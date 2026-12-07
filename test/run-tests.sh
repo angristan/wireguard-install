@@ -488,4 +488,59 @@ else
 	pass "commands get no input"
 fi
 
+# Client list and server status name peers after the "### Client" lines.
+set_common_config
+mkdir -p "$WG_DIR"
+cat >"${WG_DIR}/wg0.conf" <<'EOF'
+[Interface]
+Address = 10.66.66.1/24,fd42:42:42::1/64
+ListenPort = 51820
+PrivateKey = server-private-key
+
+### Client alice
+[Peer]
+PublicKey = alice-public-key=
+PresharedKey = alice-psk
+AllowedIPs = 10.66.66.2/32,fd42:42:42::2/128
+
+### Client bob
+[Peer]
+PublicKey = bob-public-key=
+PresharedKey = bob-psk
+AllowedIPs = 10.66.66.3/32, fd42:42:42::3/128
+EOF
+handshake_epoch=$(($(date +%s) - 120))
+cat >"${TEST_TMP}/bin/wg" <<EOF
+#!/bin/sh
+[ "\$1 \$2" = "show wg0" ] || exit 1
+case "\$3" in
+"") exit 0 ;;
+latest-handshakes) printf 'alice-public-key=\t${handshake_epoch}\nbob-public-key=\t0\nmanual-peer-key=\t0\n' ;;
+dump)
+	printf 'server-private-key\tserver-public-key\t51820\toff\n'
+	printf 'alice-public-key=\talice-psk\t203.0.113.5:40000\t10.66.66.2/32,fd42:42:42::2/128\t${handshake_epoch}\t2048\t4096\toff\n'
+	printf 'manual-peer-key=\t(none)\t(none)\t10.66.66.9/32\t0\t0\t0\toff\n'
+	;;
+*) exit 1 ;;
+esac
+EOF
+chmod +x "${TEST_TMP}/bin/wg"
+
+clients_json=$(OUTPUT_FORMAT=json listClients)
+assert_eq "client list JSON has addresses and handshakes" \
+	'{"clients":[ {"name":"alice","public_key":"alice-public-key=","allowed_ips":"10.66.66.2/32,fd42:42:42::2/128","latest_handshake":'"$handshake_epoch"'} ,{"name":"bob","public_key":"bob-public-key=","allowed_ips":"10.66.66.3/32,fd42:42:42::3/128","latest_handshake":0} ]}' \
+	"$(tr '\n' ' ' <<<"$clients_json" | sed 's/ $//')"
+clients_table=$(OUTPUT_FORMAT=table listClients)
+assert_eq "client list table shows addresses and handshake" \
+	"1)    alice            10.66.66.2/32, fd42:42:42::2/128     2m ago" \
+	"$(grep -F 'alice' <<<"$clients_table" | sed 's/^ *//')"
+
+status_json=$(OUTPUT_FORMAT=json listConnectedClients)
+assert_eq "server status JSON names known peers" "1" "$(grep -c '"name":"alice","public_key":"alice-public-key="' <<<"$status_json")"
+assert_eq "server status JSON has null name for unknown peers" "1" "$(grep -c '"name":null,"public_key":"manual-peer-key="' <<<"$status_json")"
+status_table=$(OUTPUT_FORMAT=table listConnectedClients)
+assert_eq "server status table names known peers" "1" "$(grep -c '^ *alice  *203.0.113.5:40000 ' <<<"$status_table")"
+assert_eq "server status table shortens unknown peer keys" "1" "$(grep -c '^ *manual-peer-... ' <<<"$status_table")"
+rm -f "${TEST_TMP}/bin/wg" "${WG_DIR}/wg0.conf"
+
 echo "All tests passed."

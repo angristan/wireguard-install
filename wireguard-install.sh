@@ -266,18 +266,27 @@ show_client_add_help() {
 		Options:
 			--ipv4 <addr>    Client WireGuard IPv4
 			--ipv6 <addr>    Client WireGuard IPv6
-			--output <path>  Output path for client config
+			--output <path>  Output path for client config (default: ~/<name>.conf)
+
+		Examples:
+			$SCRIPT_NAME client add alice
+			$SCRIPT_NAME client add bob --output /tmp/bob.conf
+			$SCRIPT_NAME client add charlie --ipv4 10.66.66.50
 	EOF
 }
 
 show_client_list_help() {
 	cat <<-EOF
-		List WireGuard clients
+		List WireGuard clients with their VPN addresses and last handshake
 
 		Usage: $SCRIPT_NAME client list [options]
 
 		Options:
 			--format <fmt>  Output format: table or json (default: table)
+
+		Examples:
+			$SCRIPT_NAME client list
+			$SCRIPT_NAME client list --format json
 	EOF
 }
 
@@ -289,6 +298,10 @@ show_client_revoke_help() {
 
 		Options:
 			-f, --force   Skip confirmation prompt
+
+		Examples:
+			$SCRIPT_NAME client revoke alice
+			$SCRIPT_NAME client revoke bob --force
 	EOF
 }
 
@@ -305,12 +318,16 @@ show_server_help() {
 
 show_server_status_help() {
 	cat <<-EOF
-		Show WireGuard peer status
+		Show WireGuard peer status: endpoint, last handshake and transfer per client
 
 		Usage: $SCRIPT_NAME server status [options]
 
 		Options:
 			--format <fmt>  Output format: table or json (default: table)
+
+		Examples:
+			$SCRIPT_NAME server status
+			$SCRIPT_NAME server status --format json
 	EOF
 }
 
@@ -1641,16 +1658,48 @@ getClientNames() {
 	grep -E "^### Client" "${WG_DIR}/${SERVER_WG_NIC}.conf" | cut -d ' ' -f 3
 }
 
+# Prints one line per client: name, public key and VPN addresses, separated
+# by tabs.
+getClientPeers() {
+	awk '
+		/^### Client / { name = $3; key = ""; next }
+		name == "" { next }
+		$1 == "PublicKey" { key = $3 }
+		$1 == "AllowedIPs" {
+			value = $0
+			sub(/^[^=]*=[ \t]*/, "", value)
+			gsub(/[ \t]/, "", value)
+			print name "\t" key "\t" value
+			name = ""
+		}
+	' "${WG_DIR}/${SERVER_WG_NIC}.conf"
+}
+
+# Prints the second tab-separated field of the line whose first field is $1.
+# Usage: lookupField <key> <lines>
+lookupField() {
+	awk -F '\t' -v key="$1" '$1 == key { print $2; exit }' <<<"$2"
+}
+
+# Prints a JSON string, or null for an empty value.
+json_string_or_null() {
+	if [[ -n $1 ]]; then
+		printf '"%s"' "$(json_escape "$1")"
+	else
+		printf 'null'
+	fi
+}
+
 listClients() {
 	local format="${OUTPUT_FORMAT:-table}"
-	local clients=()
-	local client
+	local peers=()
+	local peer name public_key addresses
 
-	while read -r client; do
-		[[ -n $client ]] && clients+=("$client")
-	done < <(getClientNames)
+	while IFS= read -r peer; do
+		[[ -n $peer ]] && peers+=("$peer")
+	done < <(getClientPeers)
 
-	if [[ ${#clients[@]} -eq 0 ]]; then
+	if [[ ${#peers[@]} -eq 0 ]]; then
 		if [[ $format == "json" ]]; then
 			echo '{"clients":[]}'
 		else
@@ -1659,21 +1708,38 @@ listClients() {
 		return 0
 	fi
 
+	# The last handshake is only known while the interface is up.
+	local handshakes=""
+	if wg show "$SERVER_WG_NIC" &>/dev/null; then
+		handshakes=$(wg show "$SERVER_WG_NIC" latest-handshakes)
+	fi
+
 	if [[ $format == "json" ]]; then
 		echo '{"clients":['
-		local first=true
-		for client in "${clients[@]}"; do
+		local first=true handshake_json
+		for peer in "${peers[@]}"; do
+			IFS=$'\t' read -r name public_key addresses <<<"$peer"
+			handshake_json=$(lookupField "$public_key" "$handshakes")
+			handshake_json="${handshake_json:-null}"
 			[[ $first == true ]] && first=false || printf ','
-			printf '{"name":"%s"}\n' "$(json_escape "$client")"
+			printf '{"name":"%s","public_key":"%s","allowed_ips":"%s","latest_handshake":%s}\n' \
+				"$(json_escape "$name")" "$(json_escape "$public_key")" "$(json_escape "$addresses")" "$handshake_json"
 		done
 		echo ']}'
 	else
 		log_header "WireGuard Clients"
-		printf "   %-5s %s\n" "No." "Name"
-		printf "   %-5s %s\n" "---" "----"
-		local i=1
-		for client in "${clients[@]}"; do
-			printf "   %-5s %s\n" "${i})" "$client"
+		printf "   %-5s %-16s %-36s %s\n" "No." "Name" "VPN addresses" "Last handshake"
+		printf "   %-5s %-16s %-36s %s\n" "---" "----" "-------------" "--------------"
+		local i=1 epoch handshake
+		for peer in "${peers[@]}"; do
+			IFS=$'\t' read -r name public_key addresses <<<"$peer"
+			epoch=$(lookupField "$public_key" "$handshakes")
+			if [[ -n $epoch ]]; then
+				handshake=$(formatHandshake "$epoch")
+			else
+				handshake="-"
+			fi
+			printf "   %-5s %-16s %-36s %s\n" "${i})" "$name" "${addresses//,/, }" "$handshake"
 			((i++))
 		done
 	fi
@@ -1827,6 +1893,11 @@ listConnectedClients() {
 		return 0
 	fi
 
+	# Peers are named by the "### Client <name>" line above them in the
+	# config. Lines are "public key<TAB>name".
+	local client_names
+	client_names=$(getClientPeers | awk -F '\t' '{ print $2 "\t" $1 }')
+
 	local dump
 	dump=$(wg show "$SERVER_WG_NIC" dump)
 	if [[ $(echo "$dump" | wc -l) -le 1 ]]; then
@@ -1844,21 +1915,25 @@ listConnectedClients() {
 		local first=true
 		tail -n +2 <<<"$dump" | while IFS=$'\t' read -r public_key preshared_key endpoint allowed_ips latest_handshake rx tx persistent_keepalive; do
 			[[ $first == true ]] && first=false || printf ','
-			printf '{"public_key":"%s","endpoint":"%s","allowed_ips":"%s","latest_handshake":%s,"transfer_rx":%s,"transfer_tx":%s,"persistent_keepalive":"%s"}\n' \
+			printf '{"name":%s,"public_key":"%s","endpoint":"%s","allowed_ips":"%s","latest_handshake":%s,"transfer_rx":%s,"transfer_tx":%s,"persistent_keepalive":"%s"}\n' \
+				"$(json_string_or_null "$(lookupField "$public_key" "$client_names")")" \
 				"$(json_escape "$public_key")" "$(json_escape "$endpoint")" "$(json_escape "$allowed_ips")" \
 				"${latest_handshake:-0}" "${rx:-0}" "${tx:-0}" "$(json_escape "$persistent_keepalive")"
 		done
 		echo ']}'
 	else
 		log_header "WireGuard Peers"
-		printf "   %-44s %-22s %-18s %-16s %s\n" "Public Key" "Endpoint" "Allowed IPs" "Handshake" "Transfer"
-		printf "   %-44s %-22s %-18s %-16s %s\n" "----------" "--------" "-----------" "---------" "--------"
+		printf "   %-16s %-22s %-36s %-12s %s\n" "Name" "Endpoint" "VPN addresses" "Handshake" "Transfer"
+		printf "   %-16s %-22s %-36s %-12s %s\n" "----" "--------" "-------------" "---------" "--------"
 		tail -n +2 <<<"$dump" | while IFS=$'\t' read -r public_key preshared_key endpoint allowed_ips latest_handshake rx tx persistent_keepalive; do
-			local rx_human tx_human
+			local rx_human tx_human peer_name
 			rx_human=$(formatBytes "${rx:-0}")
 			tx_human=$(formatBytes "${tx:-0}")
-			printf "   %-44s %-22s %-18s %-16s rx %s / tx %s\n" \
-				"${public_key:0:43}" "${endpoint:-none}" "$allowed_ips" "$(formatHandshake "${latest_handshake:-0}")" "$rx_human" "$tx_human"
+			peer_name=$(lookupField "$public_key" "$client_names")
+			# Peers added outside the script have no name
+			peer_name="${peer_name:-${public_key:0:12}...}"
+			printf "   %-16s %-22s %-36s %-12s rx %s / tx %s\n" \
+				"$peer_name" "${endpoint:-none}" "${allowed_ips//,/, }" "$(formatHandshake "${latest_handshake:-0}")" "$rx_human" "$tx_human"
 		done
 	fi
 }
