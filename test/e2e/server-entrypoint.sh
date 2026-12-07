@@ -113,6 +113,35 @@ if grep -Fq "### Client second" "/etc/wireguard/${WG_INTERFACE}.conf"; then
 	exit 1
 fi
 
+echo "Checking default client config paths..."
+# Client files are named after the client, so the WireGuard apps can use the
+# file name as the tunnel name (15 characters at most).
+/opt/wireguard-install.sh --no-log --no-color client add third
+grep -Fq "### Client third" "/etc/wireguard/${WG_INTERFACE}.conf"
+test -f /root/third.conf
+# Files from older versions of the script, and an unrelated file with the same name
+cp /root/third.conf "/root/${WG_INTERFACE}-client-third.conf"
+mkdir -p /home/e2e-user
+echo "not a WireGuard config" >/home/e2e-user/third.conf
+/opt/wireguard-install.sh --no-log --no-color client revoke third --force
+for removed in /root/third.conf "/root/${WG_INTERFACE}-client-third.conf"; do
+	if [[ -e $removed ]]; then
+		echo "$removed still present after revoke" >&2
+		exit 1
+	fi
+done
+if [[ ! -f /home/e2e-user/third.conf ]]; then
+	echo "Revoke removed an unrelated file with the client's name" >&2
+	exit 1
+fi
+echo "not a WireGuard config" >/root/fourth.conf
+if /opt/wireguard-install.sh --no-log --no-color client add fourth >/tmp/add-existing.log 2>&1; then
+	echo "client add overwrote an existing file at the default path" >&2
+	exit 1
+fi
+grep -Fqx "not a WireGuard config" /root/fourth.conf
+rm -rf /root/fourth.conf /home/e2e-user
+
 touch /shared/server-ready
 echo "WireGuard server E2E setup complete."
 

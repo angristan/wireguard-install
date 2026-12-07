@@ -1372,7 +1372,9 @@ getClientConfigPath() {
 	else
 		local home_dir
 		home_dir=$(getHomeDirForClient "$client_name")
-		echo "${home_dir}/${SERVER_WG_NIC}-client-${client_name}.conf"
+		# The WireGuard apps and wg-quick name the tunnel after the file, and
+		# interface names are limited to 15 characters, like client names.
+		echo "${home_dir}/${client_name}.conf"
 	fi
 }
 
@@ -1496,6 +1498,9 @@ newClient() {
 
 	local client_config_path parent_dir client_owner
 	client_config_path=$(getClientConfigPath "$CLIENT_NAME")
+	if [[ -z ${CLIENT_FILEPATH:-} && -e $client_config_path ]]; then
+		log_fatal "$client_config_path already exists. Choose another path with --output."
+	fi
 	parent_dir=$(dirname "$client_config_path")
 	run_cmd_fatal "Creating client config directory" mkdir -p "$parent_dir"
 
@@ -1628,6 +1633,39 @@ selectClient() {
 	CLIENT_NAME="${clients[$((selected - 1))]}"
 }
 
+# Prints the preshared key of a client, which is unique to its config file
+getClientPresharedKey() {
+	awk -v header="### Client $1" '
+		$0 == header { found = 1; next }
+		found && /^### Client / { exit }
+		found && $1 == "PresharedKey" { print $3; exit }
+	' "${WG_DIR}/${SERVER_WG_NIC}.conf"
+}
+
+# Removes the client config files the script wrote to home directories. Files
+# named after the client alone are removed only when they contain the client's
+# preshared key, so a user's unrelated file with the same name is kept.
+removeClientConfigFiles() {
+	local client_name="$1" psk="$2" dir legacy_file client_file
+	local dirs=("$(getHomeDirForClient "$client_name")" /root)
+	if [[ -d /home ]]; then
+		for dir in /home/*/; do
+			[[ -d $dir ]] && dirs+=("${dir%/}")
+		done
+	fi
+	while IFS= read -r dir; do
+		# Name used before client files were named after the client alone
+		legacy_file="${dir}/${SERVER_WG_NIC}-client-${client_name}.conf"
+		client_file="${dir}/${client_name}.conf"
+		if [[ -f $legacy_file ]]; then
+			run_cmd "Removing client config" rm -f "$legacy_file"
+		fi
+		if [[ -n $psk && -f $client_file ]] && grep -Fqx "PresharedKey = $psk" "$client_file"; then
+			run_cmd "Removing client config" rm -f "$client_file"
+		fi
+	done < <(printf '%s\n' "${dirs[@]}" | sort -u)
+}
+
 revokeClient() {
 	log_header "Revoke Client"
 	selectClient
@@ -1643,15 +1681,10 @@ revokeClient() {
 		fi
 	fi
 
+	local psk
+	psk=$(getClientPresharedKey "$CLIENT_NAME")
 	sed -i "/^### Client ${CLIENT_NAME}\$/,/^$/d" "${WG_DIR}/${SERVER_WG_NIC}.conf"
-
-	local default_path
-	default_path="$(getHomeDirForClient "$CLIENT_NAME")/${SERVER_WG_NIC}-client-${CLIENT_NAME}.conf"
-	run_cmd "Removing default client config" rm -f "$default_path"
-	run_cmd "Removing root client config" rm -f "/root/${SERVER_WG_NIC}-client-${CLIENT_NAME}.conf"
-	if command -v find &>/dev/null && [[ -d /home ]]; then
-		run_cmd "Removing home client configs" find /home/ -maxdepth 2 -name "${SERVER_WG_NIC}-client-${CLIENT_NAME}.conf" -delete
-	fi
+	removeClientConfigFiles "$CLIENT_NAME" "$psk"
 
 	if wg show "$SERVER_WG_NIC" &>/dev/null; then
 		run_cmd "Applying WireGuard configuration" wg syncconf "$SERVER_WG_NIC" <(wg-quick strip "$SERVER_WG_NIC")
