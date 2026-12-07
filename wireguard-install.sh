@@ -1184,11 +1184,19 @@ ipv6RouterAdvertisementSysctl() {
 installWireGuardPackages() {
 	log_header "Installing WireGuard"
 
+	# The iptables package of Fedora, EPEL, Amazon Linux and Tumbleweed uses the
+	# legacy backend, whose kernel modules newer kernels no longer ship.
+	# RHEL-compatible 8 only has the nftables backend.
+	local iptables_pkg=iptables-nft
+	if [[ $OS =~ ^(centos|oracle)$ && ${VERSION_ID%%.*} -eq 8 ]]; then
+		iptables_pkg=iptables
+	fi
+
 	if [[ $OS == "ubuntu" || $OS == "debian" ]]; then
 		run_cmd_fatal "Updating package lists" apt-get update
 		run_cmd_fatal "Installing WireGuard" apt-get install -y wireguard iproute2 iptables procps qrencode curl ca-certificates
 	elif [[ $OS == "fedora" ]]; then
-		run_cmd_fatal "Installing WireGuard" dnf install -y wireguard-tools iproute iptables procps-ng qrencode ca-certificates
+		run_cmd_fatal "Installing WireGuard" dnf install -y wireguard-tools iproute "$iptables_pkg" procps-ng qrencode ca-certificates
 	elif [[ $OS == "centos" ]]; then
 		if command -v dnf &>/dev/null; then
 			if [[ ${VERSION_ID%%.*} -eq 8 ]]; then
@@ -1201,7 +1209,7 @@ installWireGuardPackages() {
 			else
 				run_cmd "Installing EPEL repository" dnf install -y epel-release
 			fi
-			run_cmd_fatal "Installing WireGuard" dnf install -y wireguard-tools iproute iptables procps-ng ca-certificates
+			run_cmd_fatal "Installing WireGuard" dnf install -y wireguard-tools iproute "$iptables_pkg" procps-ng ca-certificates
 			run_cmd_optional "Installing qrencode" dnf install -y qrencode
 		else
 			run_cmd_fatal "Installing repositories" yum install -y epel-release elrepo-release
@@ -1220,12 +1228,14 @@ installWireGuardPackages() {
 			run_cmd "Enabling UEK repo" dnf config-manager --enable -y ol8_developer_UEKR6
 			run_cmd "Restricting UEK packages" dnf config-manager --save -y --setopt=ol8_developer_UEKR6.includepkgs='wireguard-tools*'
 		fi
-		run_cmd_fatal "Installing WireGuard" dnf install -y wireguard-tools iproute procps-ng iptables ca-certificates
+		run_cmd_fatal "Installing WireGuard" dnf install -y wireguard-tools iproute procps-ng "$iptables_pkg" ca-certificates
 		run_cmd_optional "Installing qrencode" dnf install -y qrencode
 	elif [[ $OS == "amzn2023" ]]; then
-		run_cmd_fatal "Installing WireGuard" dnf install -y wireguard-tools iproute iptables procps-ng qrencode ca-certificates
+		run_cmd_fatal "Installing WireGuard" dnf install -y wireguard-tools iproute "$iptables_pkg" procps-ng qrencode ca-certificates
 	elif [[ $OS == "opensuse" ]]; then
-		run_cmd_fatal "Installing WireGuard" zypper install -y wireguard-tools iproute2 iptables procps qrencode curl ca-certificates
+		run_cmd_fatal "Installing WireGuard" zypper install -y wireguard-tools iproute2 iptables procps qrencode curl ca-certificates gawk
+		# Leap already uses the nftables backend and has no such package
+		run_cmd_optional "Using the nftables backend for iptables" zypper install -y iptables-backend-nft
 	elif [[ $OS == "arch" ]]; then
 		if ! run_cmd "Installing WireGuard" pacman --needed --noconfirm -S wireguard-tools iproute2 iptables procps-ng qrencode; then
 			log_fatal "Arch package installation failed. Update the system manually with 'pacman -Syu', reboot if the kernel changes, then run this script again."
