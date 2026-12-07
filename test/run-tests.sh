@@ -170,6 +170,25 @@ EOF
 	cp "${bin_dir}/iptables" "${bin_dir}/ip6tables"
 }
 
+# Runs a script function with closed stdin. Prints its exit status, or "hung"
+# when it still runs after 5 seconds.
+exit_status_without_input() {
+	local pid status=0
+	bash -c 'source "$1"; LOG_FILE=""; shift; "$@"' _ "${TEST_TMP}/wireguard-install-lib.sh" "$@" </dev/null >/dev/null 2>&1 &
+	pid=$!
+	for _ in {1..50}; do
+		if ! kill -0 "$pid" 2>/dev/null; then
+			wait "$pid" || status=$?
+			echo "$status"
+			return
+		fi
+		sleep 0.1
+	done
+	kill "$pid"
+	wait "$pid" 2>/dev/null || true
+	echo hung
+}
+
 set_common_config() {
 	SERVER_PUB_IP="vpn.example.com"
 	SERVER_PUB_NIC="eth0"
@@ -454,5 +473,19 @@ rules_once=$(wc -l <"$FAKE_IPTABLES_RULES" | tr -d ' ')
 sh "${WG_DIR}/add-wg0-rules.sh"
 assert_eq "iptables add script adds 7 rules" "7" "$rules_once"
 assert_eq "iptables add script does not duplicate rules" "$rules_once" "$(wc -l <"$FAKE_IPTABLES_RULES" | tr -d ' ')"
+
+# Prompts must stop the script when the input ends, for example when the SSH
+# session closes, instead of retrying forever at 100% CPU (#566).
+assert_eq "client name prompt stops without input" "1" "$(exit_status_without_input newClient)"
+assert_eq "yes/no prompt stops without input" "1" "$(exit_status_without_input prompt_yes_no "Continue?" n answer)"
+assert_eq "menu stops without input" "1" "$(exit_status_without_input manageMenu)"
+
+# Commands run by the script must not read the answers meant for its prompts.
+command_output=$(printf 'testclient\n' | VERBOSE=1 LOG_FILE="" run_cmd "Reading input" cat)
+if [[ $command_output == *testclient* ]]; then
+	fail "commands get no input"
+else
+	pass "commands get no input"
+fi
 
 echo "All tests passed."
