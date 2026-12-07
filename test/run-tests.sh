@@ -148,6 +148,26 @@ EOF
 exit 0
 EOF
 	chmod +x "${bin_dir}/nft"
+
+	# Keeps the rules in $FAKE_IPTABLES_RULES. -C succeeds when the rule exists.
+	cat >"${bin_dir}/iptables" <<'EOF'
+#!/bin/sh
+table=filter
+if [ "$1" = "-t" ]; then
+	table=$2
+	shift 2
+fi
+action=$1
+shift
+rule="$(basename "$0") $table $*"
+case "$action" in
+-C) grep -Fqx -- "$rule" "$FAKE_IPTABLES_RULES" ;;
+-I | -A) echo "$rule" >>"$FAKE_IPTABLES_RULES" ;;
+*) exit 1 ;;
+esac
+EOF
+	chmod +x "${bin_dir}/iptables"
+	cp "${bin_dir}/iptables" "${bin_dir}/ip6tables"
 }
 
 set_common_config() {
@@ -355,6 +375,12 @@ assert_true "valid client name accepted" is_valid_client_name "alice_01-prod"
 assert_false "invalid client name rejected" is_valid_client_name "alice.example"
 assert_true "valid interface name accepted" is_valid_interface_name "wg0"
 assert_false "long interface name rejected" is_valid_interface_name "wireguardinterface"
+assert_false "WireGuard interface name with a dash rejected" is_valid_interface_name "wg-home"
+assert_true "VLAN public interface accepted" is_valid_public_interface_name "bond0.10"
+assert_true "public interface with a dash accepted" is_valid_public_interface_name "br-lan"
+assert_false "public interface with a slash rejected" is_valid_public_interface_name "eth0/1"
+assert_false "public interface named .. rejected" is_valid_public_interface_name ".."
+assert_false "long public interface name rejected" is_valid_public_interface_name "enp0s31f6.10000x"
 
 assert_eq "compact IPv6 network" "fd42:42:42::" "$(get_ipv6_network "fd42:42:42::1")"
 assert_eq "expanded IPv6 network" "fd42:42:42:42::" "$(get_ipv6_network "fd42:42:42:42::1")"
@@ -417,5 +443,16 @@ createFirewallScripts
 assert_eq "iptables backend selected" "iptables" "$FIREWALL_BACKEND"
 assert_file_contains "iptables add script opens port" "${WG_DIR}/add-wg0-rules.sh" "iptables -I INPUT -i eth0 -p udp --dport 51820 -j ACCEPT"
 assert_file_contains "iptables remove script removes NAT" "${WG_DIR}/rm-wg0-rules.sh" "iptables -t nat -D POSTROUTING -s 10.66.66.0/24 -o eth0 -j MASQUERADE"
+
+# Saved rules can be restored at boot before WireGuard starts. Running the add
+# script again must not add them twice.
+FAKE_IPTABLES_RULES="${TEST_TMP}/iptables-rules"
+export FAKE_IPTABLES_RULES
+: >"$FAKE_IPTABLES_RULES"
+sh "${WG_DIR}/add-wg0-rules.sh"
+rules_once=$(wc -l <"$FAKE_IPTABLES_RULES" | tr -d ' ')
+sh "${WG_DIR}/add-wg0-rules.sh"
+assert_eq "iptables add script adds 7 rules" "7" "$rules_once"
+assert_eq "iptables add script does not duplicate rules" "$rules_once" "$(wc -l <"$FAKE_IPTABLES_RULES" | tr -d ' ')"
 
 echo "All tests passed."

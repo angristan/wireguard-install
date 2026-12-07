@@ -230,7 +230,8 @@ show_install_help() {
 
 show_uninstall_help() {
 	cat <<-EOF
-		Remove WireGuard
+		Remove WireGuard, its configuration, and the client files it wrote to
+		/root and /home.
 
 		Usage: $SCRIPT_NAME uninstall [options]
 
@@ -562,6 +563,20 @@ validate_interface_name() {
 	fi
 }
 
+# Public interfaces can also have dots and dashes, as in VLAN interfaces such
+# as bond0.10. The WireGuard interface can't, because nftables table names
+# include it.
+is_valid_public_interface_name() {
+	local name="$1"
+	[[ $name =~ ^[a-zA-Z0-9_.-]+$ && $name != "." && $name != ".." ]] && [[ ${#name} -le $MAX_INTERFACE_NAME_LENGTH ]]
+}
+
+validate_public_interface_name() {
+	if ! is_valid_public_interface_name "$1"; then
+		log_fatal "Invalid public interface name: $1. Use alphanumeric characters, dots, dashes or underscores, max $MAX_INTERFACE_NAME_LENGTH characters."
+	fi
+}
+
 is_valid_ipv4() {
 	local ip="$1"
 	local octet
@@ -585,7 +600,7 @@ is_valid_dns() {
 
 validate_configuration() {
 	validate_interface_name "$SERVER_WG_NIC"
-	validate_interface_name "$SERVER_PUB_NIC"
+	validate_public_interface_name "$SERVER_PUB_NIC"
 	validate_port "$SERVER_PORT"
 
 	if [[ $CLIENT_IPV4 != "y" && $CLIENT_IPV6 != "y" ]]; then
@@ -770,7 +785,7 @@ installQuestions() {
 
 	while true; do
 		read -rp "Public interface: " -e -i "${SERVER_PUB_NIC:-$DETECTED_NIC}" SERVER_PUB_NIC
-		if is_valid_interface_name "$SERVER_PUB_NIC"; then
+		if is_valid_public_interface_name "$SERVER_PUB_NIC"; then
 			break
 		fi
 	done
@@ -967,6 +982,16 @@ getFirewallBackend() {
 	fi
 }
 
+# Prints a command that adds an iptables rule only when it is missing. Rules
+# can already exist at boot, when a tool such as netfilter-persistent
+# restores saved rules before WireGuard starts.
+# Usage: iptablesRule <command> <-I|-A> <chain> <rule...>
+iptablesRule() {
+	local cmd="$1" action="$2"
+	shift 2
+	echo "$cmd -C $* 2>/dev/null || $cmd $action $*"
+}
+
 createFirewallScripts() {
 	local add_rules="${WG_DIR}/add-${SERVER_WG_NIC}-rules.sh"
 	local rm_rules="${WG_DIR}/rm-${SERVER_WG_NIC}-rules.sh"
@@ -1043,23 +1068,21 @@ createFirewallScripts() {
 		EOF
 		;;
 	iptables)
-		cat >"$add_rules" <<-EOF
-			#!/bin/sh
-			set -e
-			iptables -I INPUT -i ${SERVER_PUB_NIC} -p udp --dport ${SERVER_PORT} -j ACCEPT
-			iptables -I FORWARD -i ${SERVER_WG_NIC} -j ACCEPT
-			iptables -I FORWARD -o ${SERVER_WG_NIC} -j ACCEPT
-		EOF
-		if [[ $CLIENT_IPV4 == "y" ]]; then
-			echo "iptables -t nat -A POSTROUTING -s ${ipv4_network}/24 -o ${SERVER_PUB_NIC} -j MASQUERADE" >>"$add_rules"
-		fi
-		if [[ $CLIENT_IPV6 == "y" ]]; then
-			{
-				echo "ip6tables -I FORWARD -i ${SERVER_WG_NIC} -j ACCEPT"
-				echo "ip6tables -I FORWARD -o ${SERVER_WG_NIC} -j ACCEPT"
-				echo "ip6tables -t nat -A POSTROUTING -s ${ipv6_network}/64 -o ${SERVER_PUB_NIC} -j MASQUERADE"
-			} >>"$add_rules"
-		fi
+		{
+			echo "#!/bin/sh"
+			echo "set -e"
+			iptablesRule iptables -I INPUT -i "$SERVER_PUB_NIC" -p udp --dport "$SERVER_PORT" -j ACCEPT
+			iptablesRule iptables -I FORWARD -i "$SERVER_WG_NIC" -j ACCEPT
+			iptablesRule iptables -I FORWARD -o "$SERVER_WG_NIC" -j ACCEPT
+			if [[ $CLIENT_IPV4 == "y" ]]; then
+				iptablesRule "iptables -t nat" -A POSTROUTING -s "${ipv4_network}/24" -o "$SERVER_PUB_NIC" -j MASQUERADE
+			fi
+			if [[ $CLIENT_IPV6 == "y" ]]; then
+				iptablesRule ip6tables -I FORWARD -i "$SERVER_WG_NIC" -j ACCEPT
+				iptablesRule ip6tables -I FORWARD -o "$SERVER_WG_NIC" -j ACCEPT
+				iptablesRule "ip6tables -t nat" -A POSTROUTING -s "${ipv6_network}/64" -o "$SERVER_PUB_NIC" -j MASQUERADE
+			fi
+		} >"$add_rules"
 
 		cat >"$rm_rules" <<-EOF
 			#!/bin/sh
@@ -1834,7 +1857,7 @@ listConnectedClients() {
 uninstallWg() {
 	log_header "Remove WireGuard"
 	if [[ -z ${REMOVE:-} ]]; then
-		log_warn "This will uninstall WireGuard and remove all configuration files."
+		log_warn "This will uninstall WireGuard and remove all configuration files, including client files in home directories."
 		log_warn "Back up $WG_DIR first if you want to keep your configuration."
 		read -rp "Do you really want to remove WireGuard? [y/n]: " -e -i n REMOVE
 	fi
@@ -1883,6 +1906,11 @@ uninstallWg() {
 	elif [[ $OS == "alpine" ]]; then
 		run_cmd "Removing WireGuard" apk del wireguard-tools libqrencode-tools
 	fi
+
+	local client
+	while read -r client; do
+		[[ -n $client ]] && removeClientConfigFiles "$client" "$(getClientPresharedKey "$client")"
+	done < <(getClientNames)
 
 	run_cmd "Removing WireGuard configuration" rm -rf "$WG_DIR"
 	removeWgQuickAppArmor
