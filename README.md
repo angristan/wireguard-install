@@ -47,7 +47,8 @@ The `install` subcommand is non-interactive by default. Pass `-i`/`--interactive
 ./wireguard-install.sh install -i
 ./wireguard-install.sh install --endpoint vpn.example.com --client alice --output /tmp/alice.conf
 ./wireguard-install.sh install --endpoint vpn.example.com --no-client-ipv6 --allowed-ips 0.0.0.0/0
-./wireguard-install.sh install --endpoint vpn.example.com --no-client --port 51820 --dns-primary 1.1.1.1 --mtu 1420
+./wireguard-install.sh install --endpoint vpn.example.com --dns adguard
+./wireguard-install.sh install --endpoint vpn.example.com --no-client --port 51820 --dns-primary 10.0.0.53 --mtu 1420
 ./wireguard-install.sh install --help
 ```
 

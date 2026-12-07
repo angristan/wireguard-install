@@ -106,7 +106,8 @@ if [[ $INTERACTIVE_INSTALL == "y" ]]; then
 	else
 		answers+=(1 "$WG_SERVER_IPV4")
 	fi
-	answers+=("$WG_PORT" "$WG_DNS_1" "$WG_DNS_2" "$allowed_ips" 1)
+	# 7 is the "Custom" DNS choice
+	answers+=("$WG_PORT" 7 "$WG_DNS_1" "$WG_DNS_2" "$allowed_ips" 1)
 	{
 		printf '%s\n' "${answers[@]}"
 		printf 'x%s\n' "$CLIENT_NAME"
