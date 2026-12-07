@@ -20,14 +20,14 @@ Supported distributions:
 - Alpine Linux
 - Amazon Linux 2023
 - Arch Linux
-- CentOS Stream >= 8
-- Debian >= 10
-- Fedora >= 32
-- openSUSE Leap >= 15 and Tumbleweed
-- Oracle Linux
+- CentOS Stream >= 9
+- Debian >= 12
+- Fedora >= 44
+- openSUSE Leap >= 16 and Tumbleweed
+- Oracle Linux >= 8
 - RHEL-compatible distributions >= 8
 - Rocky Linux >= 8
-- Ubuntu >= 18.04
+- Ubuntu >= 22.04
 
 ## Usage
 

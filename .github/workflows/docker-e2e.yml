@@ -22,26 +22,24 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - name: ubuntu-18.04
-            image: ubuntu:18.04
-          - name: ubuntu-20.04
-            image: ubuntu:20.04
           - name: ubuntu-22.04
             image: ubuntu:22.04
           - name: ubuntu-24.04
             image: ubuntu:24.04
-          - name: ubuntu-25.10
-            image: ubuntu:25.10
-          - name: debian-11
-            image: debian:11
+          - name: ubuntu-26.04
+            image: ubuntu:26.04
+          - name: ubuntu-26.10
+            image: ubuntu:26.10
           - name: debian-12
             image: debian:12
           - name: debian-13
             image: debian:13
-          - name: fedora-42
-            image: fedora:42
-          - name: fedora-43
-            image: fedora:43
+          - name: debian-sid
+            image: debian:sid
+          - name: fedora-44
+            image: fedora:44
+          - name: fedora-45
+            image: fedora:45
           - name: centos-stream-9
             image: quay.io/centos/centos:stream9
           - name: centos-stream-10
@@ -70,14 +68,16 @@ jobs:
             image: archlinux:latest
           - name: opensuse-leap-16.0
             image: opensuse/leap:16.0
+          - name: opensuse-leap-16.1
+            image: opensuse/leap:16.1
           - name: opensuse-tumbleweed
             image: opensuse/tumbleweed
           - name: alpine
             image: alpine:latest
         include:
           - os:
-              name: debian-12-nftables
-              image: debian:12
+              name: debian-13-nftables
+              image: debian:13
               enable_nftables: true
           - os:
               name: ubuntu-24.04-dual-stack

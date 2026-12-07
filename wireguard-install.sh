@@ -386,19 +386,20 @@ checkOS() {
 	OS="${ID}"
 	case "$ID" in
 	debian | raspbian)
-		if ! version_ge "$VERSION_ID" "10"; then
-			log_fatal "Your version of Debian (${VERSION_ID}) is not supported. Please use Debian 10 Buster or later."
+		# Debian testing and unstable have no VERSION_ID
+		if [[ -n ${VERSION_ID:-} ]] && ! version_ge "$VERSION_ID" "12"; then
+			log_fatal "Your version of Debian (${VERSION_ID}) is not supported. Please use Debian 12 or later."
 		fi
 		OS=debian
 		;;
 	ubuntu)
-		if ! version_ge "$VERSION_ID" "18.04"; then
-			log_fatal "Your version of Ubuntu (${VERSION_ID}) is not supported. Please use Ubuntu 18.04 or later."
+		if ! version_ge "$VERSION_ID" "22.04"; then
+			log_fatal "Your version of Ubuntu (${VERSION_ID}) is not supported. Please use Ubuntu 22.04 or later."
 		fi
 		;;
 	fedora)
-		if ! version_ge "$VERSION_ID" "32"; then
-			log_fatal "Your version of Fedora (${VERSION_ID}) is not supported. Please use Fedora 32 or later."
+		if ! version_ge "$VERSION_ID" "44"; then
+			log_fatal "Your version of Fedora (${VERSION_ID}) is not supported. Please use Fedora 44 or later."
 		fi
 		;;
 	centos | almalinux | rocky | rhel)
@@ -425,8 +426,8 @@ checkOS() {
 		;;
 	opensuse-leap)
 		OS=opensuse
-		if ! version_ge "${VERSION_ID%%.*}" "15"; then
-			log_fatal "Your version of openSUSE Leap (${VERSION_ID}) is not supported. Please use Leap 15 or later."
+		if ! version_ge "${VERSION_ID%%.*}" "16"; then
+			log_fatal "Your version of openSUSE Leap (${VERSION_ID}) is not supported. Please use Leap 16 or later."
 		fi
 		;;
 	arch)
@@ -1126,16 +1127,9 @@ installCurlCommand() {
 installWireGuardPackages() {
 	log_header "Installing WireGuard"
 
-	if [[ $OS == "ubuntu" ]] || [[ $OS == "debian" && ${VERSION_ID%%.*} -gt 10 ]]; then
+	if [[ $OS == "ubuntu" || $OS == "debian" ]]; then
 		run_cmd_fatal "Updating package lists" apt-get update
 		run_cmd_fatal "Installing WireGuard" apt-get install -y wireguard iproute2 iptables procps qrencode curl ca-certificates
-	elif [[ $OS == "debian" ]]; then
-		if ! grep -rqs "^deb .* buster-backports" /etc/apt/; then
-			echo "deb http://deb.debian.org/debian buster-backports main" >/etc/apt/sources.list.d/backports.list
-		fi
-		run_cmd_fatal "Updating package lists" apt-get update
-		run_cmd_fatal "Installing dependencies" apt-get install -y iproute2 iptables procps qrencode curl ca-certificates
-		run_cmd_fatal "Installing WireGuard from backports" apt-get install -y -t buster-backports wireguard
 	elif [[ $OS == "fedora" ]]; then
 		run_cmd_fatal "Installing WireGuard" dnf install -y wireguard-tools iproute iptables procps-ng qrencode ca-certificates
 	elif [[ $OS == "centos" ]]; then
