@@ -1,13 +1,11 @@
 ARG BASE_IMAGE=ubuntu:24.04
 FROM ${BASE_IMAGE}
 
+# Set to "y" to install and enable nftables or firewalld for testing
 ARG ENABLE_NFTABLES=n
+ARG ENABLE_FIREWALLD=n
 
 ENV DEBIAN_FRONTEND=noninteractive
-
-COPY wireguard-install.sh /opt/wireguard-install.sh
-COPY test/e2e/server-entrypoint.sh /opt/e2e/server-entrypoint.sh
-COPY test/e2e/ipv6-router-advertisement.sh /opt/e2e/ipv6-router-advertisement.sh
 
 RUN if command -v apk >/dev/null; then \
 		apk add --no-cache bash; \
@@ -16,6 +14,18 @@ RUN if command -v apk >/dev/null; then \
 # Disposable Arch containers need fresh package databases; keep this out of the host installer.
 RUN if command -v pacman >/dev/null; then \
 		pacman --disable-sandbox -Syu --noconfirm && pacman -Scc --noconfirm; \
+	fi
+
+# Boot systemd in the container, so the test exercises the wg-quick@ service
+# like on a real server. Alpine uses OpenRC and runs the test directly.
+RUN if command -v apt-get >/dev/null; then \
+		apt-get update && apt-get install -y --no-install-recommends systemd systemd-sysv && rm -rf /var/lib/apt/lists/*; \
+	elif command -v dnf >/dev/null; then \
+		dnf install -y systemd && dnf clean all; \
+	elif command -v yum >/dev/null; then \
+		yum install -y systemd && yum clean all; \
+	elif command -v zypper >/dev/null; then \
+		zypper install -y systemd && zypper clean -a; \
 	fi
 
 RUN if [ "$ENABLE_NFTABLES" = "y" ]; then \
@@ -34,6 +44,67 @@ RUN if [ "$ENABLE_NFTABLES" = "y" ]; then \
 		fi; \
 	fi
 
+RUN if [ "$ENABLE_FIREWALLD" = "y" ]; then \
+		if command -v dnf >/dev/null; then \
+			dnf install -y firewalld && dnf clean all; \
+		elif command -v apt-get >/dev/null; then \
+			apt-get update && apt-get install -y --no-install-recommends firewalld && rm -rf /var/lib/apt/lists/*; \
+		fi; \
+		systemctl enable firewalld; \
+	fi
+
+# The nftables service loads an empty ruleset. Flushing the ruleset would
+# remove Docker's DNS rules, and Fedora and RHEL flush it in the unit itself.
+RUN if [ "$ENABLE_NFTABLES" = "y" ] && command -v systemctl >/dev/null; then \
+		systemctl enable nftables; \
+		echo '#!/usr/sbin/nft -f' >/etc/nftables.conf; \
+		if [ -f /etc/sysconfig/nftables.conf ]; then \
+			mkdir -p /etc/systemd/system/nftables.service.d; \
+			printf '%s\n' '[Service]' \
+				'ExecStart=' 'ExecStart=/usr/sbin/nft -f /etc/sysconfig/nftables.conf' \
+				'ExecReload=' 'ExecReload=/usr/sbin/nft -f /etc/sysconfig/nftables.conf' \
+				>/etc/systemd/system/nftables.service.d/no-flush.conf; \
+		fi; \
+	fi
+
+COPY wireguard-install.sh /opt/wireguard-install.sh
+COPY test/e2e/server-entrypoint.sh /opt/e2e/server-entrypoint.sh
+COPY test/e2e/ipv6-router-advertisement.sh /opt/e2e/ipv6-router-advertisement.sh
 RUN chmod +x /opt/wireguard-install.sh /opt/e2e/server-entrypoint.sh /opt/e2e/ipv6-router-advertisement.sh
 
-ENTRYPOINT ["/opt/e2e/server-entrypoint.sh"]
+# Run the test as a systemd service. PassEnvironment passes the docker run -e
+# variables from PID 1 to the service. Nothing configures systemd-networkd in
+# the container, so its wait-online service would only delay the boot.
+RUN if command -v systemctl >/dev/null; then \
+		printf '%s\n' \
+			'[Unit]' \
+			'Description=WireGuard installer E2E test' \
+			'After=network.target firewalld.service nftables.service' \
+			'' \
+			'[Service]' \
+			'Type=oneshot' \
+			'Environment=HOME=/root' \
+			'PassEnvironment=CLIENT_IPV6 FULL_TUNNEL_TEST FIREWALL_BACKEND_OVERRIDE WG_ENDPOINT INTERACTIVE_INSTALL EXPECTED_FIREWALL_BACKEND' \
+			'WorkingDirectory=/root' \
+			'ExecStart=/opt/e2e/server-entrypoint.sh' \
+			'RemainAfterExit=yes' \
+			'StandardOutput=journal+console' \
+			'StandardError=journal+console' \
+			'' \
+			'[Install]' \
+			'WantedBy=multi-user.target' \
+			>/etc/systemd/system/wireguard-e2e.service \
+		&& systemctl enable wireguard-e2e.service \
+		&& systemctl mask systemd-networkd-wait-online.service; \
+	fi
+
+RUN printf '%s\n' \
+	'#!/bin/sh' \
+	'for init in /usr/lib/systemd/systemd /lib/systemd/systemd; do' \
+	'	[ -x "$init" ] && exec "$init"' \
+	'done' \
+	'exec /opt/e2e/server-entrypoint.sh' \
+	>/opt/e2e/init.sh && chmod +x /opt/e2e/init.sh
+
+STOPSIGNAL SIGRTMIN+3
+ENTRYPOINT ["/opt/e2e/init.sh"]

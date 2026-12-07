@@ -1,14 +1,17 @@
-ARG BASE_IMAGE=ubuntu:24.04
+ARG BASE_IMAGE=debian:13
 FROM ${BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive
 
+# openresolv lets wg-quick apply the DNS line of the client config.
 RUN apt-get update \
 	&& apt-get install -y --no-install-recommends \
 		ca-certificates \
 		iproute2 \
 		iptables \
 		iputils-ping \
+		openresolv \
+		procps \
 		wireguard-tools \
 	&& rm -rf /var/lib/apt/lists/*
 
