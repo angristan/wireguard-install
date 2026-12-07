@@ -203,8 +203,11 @@ if ! grep -Fq "${WG_SERVER_IPV4%.*}." /tmp/firewall-before; then
 	cat /tmp/firewall-before >&2
 	exit 1
 fi
-# Restarting the service must not duplicate or lose rules.
+# Restarting the service must not duplicate or lose rules. Neither must
+# running the add script while the rules exist, as when saved rules are
+# restored at boot (#578).
 restart_wireguard
+"/etc/wireguard/add-${WG_INTERFACE}-rules.sh"
 firewall_snapshot >/tmp/firewall-after
 # Minimal images do not ship diff.
 if [[ $(</tmp/firewall-before) != "$(</tmp/firewall-after)" ]]; then
@@ -277,11 +280,15 @@ if ! has_systemd; then
 	wg-quick down "$WG_INTERFACE"
 fi
 
+# Uninstall removes the client files it wrote to home directories.
+"${INSTALLER[@]}" client add leftover
+test -f /root/leftover.conf
+
 echo "Uninstalling WireGuard..."
 "${INSTALLER[@]}" uninstall --force
 
 leftovers=()
-for path in /etc/wireguard /etc/sysctl.d/99-wireguard.conf; do
+for path in /etc/wireguard /etc/sysctl.d/99-wireguard.conf /root/leftover.conf; do
 	[[ -e $path ]] && leftovers+=("$path")
 done
 ip link show "$WG_INTERFACE" >/dev/null 2>&1 && leftovers+=("interface $WG_INTERFACE")
