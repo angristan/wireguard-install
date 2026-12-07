@@ -80,6 +80,14 @@ jobs:
               image: debian:13
               enable_nftables: true
           - os:
+              name: fedora-44-firewalld
+              image: fedora:44
+              enable_firewalld: true
+          - os:
+              name: ubuntu-26.04-interactive
+              image: ubuntu:26.04
+              interactive: true
+          - os:
               name: ubuntu-24.04-dual-stack
               image: ubuntu:24.04
               client_ipv6: true
@@ -115,6 +123,8 @@ jobs:
         env:
           SERVER_BASE_IMAGE: ${{ matrix.os.image }}
           ENABLE_NFTABLES: ${{ matrix.os.enable_nftables && 'y' || 'n' }}
+          ENABLE_FIREWALLD: ${{ matrix.os.enable_firewalld && 'y' || 'n' }}
+          INTERACTIVE_INSTALL: ${{ matrix.os.interactive && 'y' || 'n' }}
           CLIENT_IPV6: ${{ matrix.os.client_ipv6 && 'y' || 'n' }}
           FULL_TUNNEL_TEST: ${{ matrix.os.full_tunnel && 'y' || 'n' }}
         run: bash test/e2e/run-docker-e2e.sh
