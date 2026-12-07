@@ -269,6 +269,15 @@ echo "WireGuard server E2E setup complete."
 
 echo "Waiting for the client to request the revocation..."
 wait_for_file /shared/revoke-request 300
+# The connected client shows by name, with a handshake.
+"${INSTALLER[@]}" server status --format json >/tmp/status.json
+"${INSTALLER[@]}" server status
+if ! grep -Eq "\"name\":\"${REVOKEE_NAME}\",.*\"latest_handshake\":[1-9]" /tmp/status.json; then
+	echo "server status does not show a handshake for ${REVOKEE_NAME}" >&2
+	cat /tmp/status.json >&2
+	exit 1
+fi
+"${INSTALLER[@]}" client list
 "${INSTALLER[@]}" client revoke "$REVOKEE_NAME" --force
 touch /shared/revoked
 
