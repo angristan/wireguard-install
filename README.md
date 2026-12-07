@@ -40,6 +40,8 @@ It will install WireGuard (kernel module and tools) on the server, configure it,
 
 Run the script again to add or remove clients!
 
+The script doesn't install `resolvconf`, because the server configuration has no `DNS =` line. If you add one to `/etc/wireguard/wg0.conf`, or use a client configuration on the server, install `resolvconf` (or `systemd-resolved`) first. Otherwise `wg-quick` fails with `resolvconf: command not found`.
+
 ## Providers
 
 I recommend these cheap cloud providers for your VPN server:
