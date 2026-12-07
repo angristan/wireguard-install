@@ -206,8 +206,13 @@ fi
 # Restarting the service must not duplicate or lose rules.
 restart_wireguard
 firewall_snapshot >/tmp/firewall-after
-if ! diff -u /tmp/firewall-before /tmp/firewall-after; then
+# Minimal images do not ship diff.
+if [[ $(</tmp/firewall-before) != "$(</tmp/firewall-after)" ]]; then
 	echo "Firewall rules changed after restarting WireGuard" >&2
+	echo "Before:" >&2
+	cat /tmp/firewall-before >&2
+	echo "After:" >&2
+	cat /tmp/firewall-after >&2
 	exit 1
 fi
 
