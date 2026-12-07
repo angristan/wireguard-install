@@ -168,6 +168,11 @@ rule="$(basename "$0") $table $*"
 case "$action" in
 -C) grep -Fqx -- "$rule" "$FAKE_IPTABLES_RULES" ;;
 -I | -A) echo "$rule" >>"$FAKE_IPTABLES_RULES" ;;
+-N | -X) ;;
+-F)
+	grep -Fv -- "$(basename "$0") $table $1 " "$FAKE_IPTABLES_RULES" >"${FAKE_IPTABLES_RULES}.tmp" || true
+	mv "${FAKE_IPTABLES_RULES}.tmp" "$FAKE_IPTABLES_RULES"
+	;;
 *) exit 1 ;;
 esac
 EOF
@@ -208,6 +213,9 @@ set_common_config() {
 	CLIENT_DNS_1="1.1.1.1"
 	CLIENT_DNS_2="2606:4700:4700::1111"
 	ALLOWED_IPS="0.0.0.0/0,::/0"
+	ROUTE_INTERNET="y"
+	CLIENT_TO_CLIENT="n"
+	LOCAL_NETWORKS=""
 	MTU="1420"
 	FIREWALL_BACKEND="iptables"
 }
@@ -295,6 +303,8 @@ install_prompt_log="${TEST_TMP}/install-prompts.log"
 if (
 	set +u
 	set_common_config
+	# Install options answer the access policy questions, so none are set here.
+	unset ROUTE_INTERNET CLIENT_TO_CLIENT LOCAL_NETWORKS
 	APPROVE_INSTALL=y
 	CLIENT_DNS_1="9.9.9.9"
 	CLIENT_DNS_2="149.112.112.112"
@@ -366,7 +376,8 @@ assert_file_contains "interactive install prompts for prefilled server port" "$i
 assert_file_contains "interactive install prompts for DNS provider" "$install_prompt_log" "DNS [1-7]: "
 assert_file_contains "interactive install prompts for prefilled primary DNS" "$install_prompt_log" "Primary DNS resolver: "
 assert_file_contains "interactive install prompts for prefilled secondary DNS" "$install_prompt_log" "Secondary DNS resolver (optional): "
-assert_file_contains "interactive install explains all-traffic AllowedIPs" "${TEST_TMP}/stdout" "0.0.0.0/0,::/0 routes all IPv4 and IPv6 client traffic through the VPN."
+assert_file_contains "interactive install asks about internet routing" "$install_prompt_log" "Route client internet traffic through the VPN? [y/n]: "
+assert_file_contains "interactive install asks about client-to-client access" "$install_prompt_log" "Allow clients to reach each other? [y/n]: "
 assert_file_contains "interactive install prompts for prefilled AllowedIPs" "$install_prompt_log" "Allowed IPs list for generated clients: "
 assert_file_contains "interactive install prompts for MTU mode" "$install_prompt_log" "MTU choice [1-2]: "
 assert_file_contains "interactive install prompts for prefilled custom MTU" "$install_prompt_log" "MTU [576-65535]: "
@@ -493,10 +504,10 @@ FAKE_IPTABLES_RULES="${TEST_TMP}/iptables-rules"
 export FAKE_IPTABLES_RULES
 : >"$FAKE_IPTABLES_RULES"
 sh "${WG_DIR}/add-wg0-rules.sh"
-rules_once=$(wc -l <"$FAKE_IPTABLES_RULES" | tr -d ' ')
+rules_once=$(sort "$FAKE_IPTABLES_RULES")
 sh "${WG_DIR}/add-wg0-rules.sh"
-assert_eq "iptables add script adds 7 rules" "7" "$rules_once"
-assert_eq "iptables add script does not duplicate rules" "$rules_once" "$(wc -l <"$FAKE_IPTABLES_RULES" | tr -d ' ')"
+assert_file_contains "iptables add script sends client traffic to the policy chain" "$FAKE_IPTABLES_RULES" "iptables filter FORWARD -i wg0 -j wireguard-wg0"
+assert_eq "iptables add script does not duplicate rules" "$rules_once" "$(sort "$FAKE_IPTABLES_RULES")"
 
 # Prompts must stop the script when the input ends, for example when the SSH
 # session closes, instead of retrying forever at 100% CPU (#566).
@@ -595,5 +606,92 @@ install_options() (
 )
 assert_fails "unknown DNS provider option fails" install_options --dns nope
 assert_file_contains "unknown DNS provider error lists providers" "${TEST_TMP}/stderr" "Valid providers: cloudflare quad9"
+
+# Access policies
+assert_true "IPv4 network CIDR is valid" is_valid_ipv4_cidr 192.168.1.0/24
+assert_false "IPv4 CIDR with host bits is invalid" is_valid_ipv4_cidr 192.168.1.1/24
+assert_false "IPv4 CIDR without prefix is invalid" is_valid_ipv4_cidr 192.168.1.0
+assert_true "IPv6 network CIDR is valid" is_valid_ipv6_cidr fd00:1::/64
+assert_false "IPv6 CIDR with host bits is invalid" is_valid_ipv6_cidr fd00:1::1/64
+assert_true "full IPv6 network CIDR is valid" is_valid_ipv6_cidr 2001:db8:0:0:0:0:0:0/32
+assert_true "nested IPv4 networks overlap" cidrs_overlap 10.66.66.0/24 10.0.0.0/8
+assert_false "neighbor IPv4 networks don't overlap" cidrs_overlap 192.168.1.0/24 192.168.2.0/24
+assert_true "ULA network is in fc00::/7" cidrs_overlap fd42:42:42::/64 fc00::/7
+assert_false "neighbor IPv6 networks don't overlap" cidrs_overlap fd42:42:42::/64 fd42:42:43::/64
+
+# Prints the AllowedIPs and DNS line clients get for the given settings.
+policy_for() {
+	(
+		set_common_config
+		unset DNS_PROVIDER
+		CLIENT_DNS_1=""
+		CLIENT_DNS_2=""
+		for setting in "$@"; do
+			eval "$setting"
+		done
+		validate_access_policy
+		applyPolicyDns
+		echo "allowed=$(policy_allowed_ips) dns=$(buildDnsList)"
+	) 2>/dev/null
+}
+
+assert_eq "default policy routes all traffic" "allowed=0.0.0.0/0,::/0 dns=1.1.1.1,1.0.0.1" "$(policy_for)"
+assert_eq "without internet routing, clients route the VPN and local networks and keep their DNS" \
+	"allowed=10.66.66.0/24,fd42:42:42::/64,192.168.1.0/24,fd00:1::/64 dns=" \
+	"$(policy_for ROUTE_INTERNET=n 'LOCAL_NETWORKS="192.168.1.0/24, fd00:1::/64,192.168.1.0/24"')"
+assert_eq "without internet routing, a LAN resolver is kept" \
+	"allowed=10.66.66.0/24,fd42:42:42::/64,192.168.1.0/24 dns=192.168.1.2" \
+	"$(policy_for ROUTE_INTERNET=n LOCAL_NETWORKS=192.168.1.0/24 CLIENT_DNS_1=192.168.1.2)"
+assert_eq "without internet routing, clients route to a resolver outside the local networks" \
+	"allowed=10.66.66.0/24,fd42:42:42::/64,10.0.0.53/32 dns=10.0.0.53" \
+	"$(policy_for ROUTE_INTERNET=n CLIENT_DNS_1=10.0.0.53)"
+assert_fails "local network with host bits fails" policy_for LOCAL_NETWORKS=192.168.1.1/24
+assert_fails "local network overlapping the VPN subnet fails" policy_for LOCAL_NETWORKS=10.66.0.0/16
+assert_fails "IPv6 local network without IPv6 clients fails" policy_for CLIENT_IPV6=n LOCAL_NETWORKS=fd00:1::/64
+assert_fails "invalid internet routing value fails" policy_for ROUTE_INTERNET=maybe
+
+# bash 3.2 can't parse a case statement inside $( ), so this is a function.
+detect_with_fake_routes() (
+	set_common_config
+	ip() {
+		case "$*" in
+		"-4 -o route show type unicast scope link")
+			printf '%s\n' \
+				"192.168.1.0/24 dev eth1 proto kernel scope link src 192.168.1.10" \
+				"203.0.113.0/24 dev eth0 proto kernel scope link src 203.0.113.10" \
+				"10.66.66.0/24 dev wg0 proto kernel scope link src 10.66.66.1" \
+				"172.17.0.0/16 dev docker0 proto kernel scope link src 172.17.0.1"
+			;;
+		"-6 -o route show type unicast")
+			printf '%s\n' \
+				"fd00:1::/64 dev eth1 proto kernel metric 256 pref medium" \
+				"fd42:42:42::/64 dev wg0 proto kernel metric 256 pref medium" \
+				"fd00:2::/64 via fd00:1::1 dev eth1 metric 1024 pref medium" \
+				"2001:db8::/64 dev eth0 proto kernel metric 256 pref medium"
+			;;
+		esac
+	}
+	detect_private_local_networks
+)
+detected_networks=$(detect_with_fake_routes)
+assert_eq "suggested local networks are the connected private networks" "192.168.1.0/24,172.17.0.0/16,fd00:1::/64" "$detected_networks"
+
+# The iptables chain applies the policy in order: allowed destinations first,
+# then the rejected ones.
+iptables_chain_for() {
+	(
+		set_common_config
+		for setting in "$@"; do
+			eval "$setting"
+		done
+		iptablesPolicyRules 4 | sed -n 's/^iptables -A wireguard-wg0 //p'
+	)
+}
+assert_eq "default policy isolates clients and blocks private ranges" \
+	"-d 10.66.66.0/24 -j REJECT|-d 10.0.0.0/8 -j REJECT|-d 100.64.0.0/10 -j REJECT|-d 127.0.0.0/8 -j REJECT|-d 169.254.0.0/16 -j REJECT|-d 172.16.0.0/12 -j REJECT|-d 192.168.0.0/16 -j REJECT|-j ACCEPT" \
+	"$(iptables_chain_for CLIENT_DNS_1= CLIENT_DNS_2= | paste -sd'|' -)"
+assert_eq "local networks, DNS resolvers and client-to-client traffic are allowed before the blocks" \
+	"-d 192.168.1.0/24 -j ACCEPT|-d 10.0.0.53/32 -p udp --dport 53 -j ACCEPT|-d 10.0.0.53/32 -p tcp --dport 53 -j ACCEPT|-d 10.66.66.0/24 -j ACCEPT|-j REJECT" \
+	"$(iptables_chain_for ROUTE_INTERNET=n CLIENT_TO_CLIENT=y LOCAL_NETWORKS=192.168.1.0/24 CLIENT_DNS_1=10.0.0.53 CLIENT_DNS_2= | paste -sd'|' -)"
 
 echo "All tests passed."

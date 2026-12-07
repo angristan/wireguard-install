@@ -28,6 +28,11 @@ DNS_PROVIDER_LABELS=(
 readonly DEFAULT_ALLOWED_IPS_IPV4="0.0.0.0/0"
 readonly DEFAULT_ALLOWED_IPS_IPV6="::/0"
 readonly FIREWALLD_ZONE="wireguard-install"
+# Private, shared, loopback and link-local ranges. With internet routing,
+# clients can't reach them unless they are local networks. They include
+# home and cloud LANs, and cloud metadata services such as 169.254.169.254.
+PROTECTED_IPV4_NETWORKS=(10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16)
+PROTECTED_IPV6_NETWORKS=(::1/128 fc00::/7 fe80::/10)
 readonly FIREWALLD_POLICY="wireguard-egress"
 readonly MAX_INTERFACE_NAME_LENGTH=15
 readonly MAX_CLIENT_NAME_LENGTH=64
@@ -232,7 +237,14 @@ show_install_help() {
 			                        google, opendns, adguard, custom
 			--dns-primary <addr>    Custom primary DNS resolver (implies --dns custom)
 			--dns-secondary <addr>  Custom secondary DNS resolver (optional)
+			--route-internet        Route client internet traffic through the VPN (default)
+			--no-route-internet     Only route the VPN subnet and local networks
+			--client-to-client      Allow clients to reach each other
+			--no-client-to-client   Isolate clients from each other (default)
+			--local-network <cidr>  Allow clients to reach a network on the server's
+			                        side, such as 192.168.1.0/24. Repeat for more.
 			--allowed-ips <list>    AllowedIPs for generated clients
+			                        (default: from the options above)
 			--mtu <size>            WireGuard MTU (576-65535)
 			--client <name>         Initial client name (default: client)
 			--output <path>         Output path for the initial client config
@@ -243,6 +255,8 @@ show_install_help() {
 			$SCRIPT_NAME install --endpoint vpn.example.com --port 51820
 			$SCRIPT_NAME install --dns adguard
 			$SCRIPT_NAME install --dns-primary 10.0.0.53
+			$SCRIPT_NAME install --no-route-internet --local-network 192.168.1.0/24
+			$SCRIPT_NAME install --client-to-client
 			$SCRIPT_NAME install --no-client-ipv6 --client alice --output /tmp/alice.conf
 			$SCRIPT_NAME install -i
 	EOF
@@ -635,6 +649,272 @@ is_valid_dns() {
 	is_valid_ipv4 "$dns" || is_valid_ipv6 "$dns"
 }
 
+# Prints the 32-bit value of an IPv4 address.
+ipv4_to_int() {
+	local a b c d
+	IFS='.' read -r a b c d <<<"$1"
+	echo $(((10#$a << 24) | (10#$b << 16) | (10#$c << 8) | 10#$d))
+}
+
+# Prints the netmask of an IPv4 prefix length as a 32-bit value.
+ipv4_prefix_mask() {
+	if (($1 == 0)); then
+		echo 0
+	else
+		echo $(((0xFFFFFFFF << (32 - $1)) & 0xFFFFFFFF))
+	fi
+}
+
+# Succeeds for a network-aligned IPv4 CIDR such as 192.168.1.0/24.
+is_valid_ipv4_cidr() {
+	local cidr="$1" address prefix
+	[[ $cidr == */* ]] || return 1
+	address=${cidr%/*}
+	prefix=${cidr##*/}
+	is_valid_ipv4 "$address" || return 1
+	[[ $prefix =~ ^(0|[1-9][0-9]?)$ ]] && ((prefix >= 1 && prefix <= 32)) || return 1
+	local ip mask
+	ip=$(ipv4_to_int "$address")
+	mask=$(ipv4_prefix_mask "$prefix")
+	(((ip & mask) == ip))
+}
+
+# Prints the eight 16-bit groups of an IPv6 address, separated by spaces.
+expand_ipv6_address() {
+	local address="$1" left right part
+	local -a left_parts=() right_parts=() groups=()
+	[[ $address == *:* && $address =~ ^[0-9a-fA-F:]+$ ]] || return 1
+	if [[ $address == *::* ]]; then
+		[[ ${address#*::} != *::* ]] || return 1
+		left=${address%%::*}
+		right=${address#*::}
+		[[ -z $left ]] || IFS=':' read -r -a left_parts <<<"$left"
+		[[ -z $right ]] || IFS=':' read -r -a right_parts <<<"$right"
+		((${#left_parts[@]} + ${#right_parts[@]} < 8)) || return 1
+	else
+		IFS=':' read -r -a left_parts <<<"$address"
+		((${#left_parts[@]} == 8)) || return 1
+	fi
+	for part in ${left_parts[@]+"${left_parts[@]}"}; do
+		[[ $part =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+		groups+=("$((16#$part))")
+	done
+	while ((${#groups[@]} + ${#right_parts[@]} < 8)); do
+		groups+=(0)
+	done
+	for part in ${right_parts[@]+"${right_parts[@]}"}; do
+		[[ $part =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+		groups+=("$((16#$part))")
+	done
+	echo "${groups[*]}"
+}
+
+# Succeeds for a network-aligned IPv6 CIDR such as fd00:1::/64.
+is_valid_ipv6_cidr() {
+	local cidr="$1" prefix groups group remaining
+	[[ $cidr == */* ]] || return 1
+	prefix=${cidr##*/}
+	[[ $prefix =~ ^(0|[1-9][0-9]{0,2})$ ]] && ((prefix >= 1 && prefix <= 128)) || return 1
+	groups=$(expand_ipv6_address "${cidr%/*}") || return 1
+	remaining=$prefix
+	for group in $groups; do
+		if ((remaining >= 16)); then
+			remaining=$((remaining - 16))
+		elif ((remaining > 0)); then
+			(((group & ((1 << (16 - remaining)) - 1)) == 0)) || return 1
+			remaining=0
+		else
+			((group == 0)) || return 1
+		fi
+	done
+}
+
+# Succeeds when two CIDRs of the same family share addresses.
+cidrs_overlap() {
+	local first="$1" second="$2" prefix
+	prefix=${first##*/}
+	((${second##*/} < prefix)) && prefix=${second##*/}
+	if [[ $first == *.* ]]; then
+		[[ $second == *.* ]] || return 1
+		local mask
+		mask=$(ipv4_prefix_mask "$prefix")
+		((($(ipv4_to_int "${first%/*}") & mask) == ($(ipv4_to_int "${second%/*}") & mask)))
+		return
+	fi
+	[[ $second == *:* ]] || return 1
+	local -a first_groups second_groups
+	read -r -a first_groups <<<"$(expand_ipv6_address "${first%/*}")"
+	read -r -a second_groups <<<"$(expand_ipv6_address "${second%/*}")"
+	local i mask
+	for i in 0 1 2 3 4 5 6 7; do
+		((prefix <= 0)) && return 0
+		if ((prefix >= 16)); then
+			((first_groups[i] == second_groups[i])) || return 1
+			prefix=$((prefix - 16))
+		else
+			mask=$(((0xFFFF << (16 - prefix)) & 0xFFFF))
+			(((first_groups[i] & mask) == (second_groups[i] & mask)))
+			return
+		fi
+	done
+}
+
+# Succeeds when the CIDR is inside a private range: RFC 1918 for IPv4, unique
+# local addresses (fc00::/7) for IPv6.
+is_private_network() {
+	local cidr="$1" range
+	if [[ $cidr == *.* ]]; then
+		for range in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
+			((${cidr##*/} >= ${range##*/})) && cidrs_overlap "$cidr" "$range" && return 0
+		done
+		return 1
+	fi
+	((${cidr##*/} >= 7)) && cidrs_overlap "$cidr" fc00::/7
+}
+
+# Prints the client VPN subnets of the enabled IP versions, one per line.
+vpn_networks() {
+	if [[ $CLIENT_IPV4 == "y" ]]; then
+		echo "$(get_ipv4_network "$SERVER_WG_IPV4")/24"
+	fi
+	if [[ $CLIENT_IPV6 == "y" ]]; then
+		echo "$(get_ipv6_network "$SERVER_WG_IPV6")/64"
+	fi
+}
+
+# Prints the local networks of one IP version (4 or 6), one per line.
+local_networks_for_family() {
+	local family="$1" network
+	[[ -n ${LOCAL_NETWORKS:-} ]] || return 0
+	for network in ${LOCAL_NETWORKS//,/ }; do
+		if [[ $family == "4" && $network == *.* ]] || [[ $family == "6" && $network == *:* ]]; then
+			echo "$network"
+		fi
+	done
+}
+
+# Prints the client DNS resolvers of one IP version as host CIDRs, one per
+# line. The firewall always lets clients reach them on port 53, even in a
+# blocked range. Resolvers in the VPN subnet are on the server itself, and
+# resolvers in a local network are already reachable, so they are skipped.
+dns_hosts_for_family() {
+	local family="$1" server host network covered
+	for server in ${CLIENT_DNS_1:-} ${CLIENT_DNS_2:-}; do
+		if [[ $family == "4" && $server == *.* ]]; then
+			host="$server/32"
+		elif [[ $family == "6" && $server == *:* ]]; then
+			host="$server/128"
+		else
+			continue
+		fi
+		covered=n
+		while read -r network; do
+			[[ -n $network ]] && cidrs_overlap "$host" "$network" && covered=y
+		done < <(
+			vpn_networks
+			local_networks_for_family "$family"
+		)
+		[[ $covered == "y" ]] || echo "$host"
+	done
+}
+
+# Removes spaces and duplicates from LOCAL_NETWORKS, and fails on an invalid
+# network.
+normalize_local_networks() {
+	local network normalized=""
+	for network in ${LOCAL_NETWORKS//,/ }; do
+		if ! is_valid_ipv4_cidr "$network" && ! is_valid_ipv6_cidr "$network"; then
+			log_fatal "Invalid local network: $network. Use a network address such as 192.168.1.0/24 or fd00:1::/64."
+		fi
+		[[ ",$normalized," == *",$network,"* ]] || normalized="${normalized:+$normalized,}$network"
+	done
+	LOCAL_NETWORKS=$normalized
+}
+
+validate_access_policy() {
+	case "$ROUTE_INTERNET" in
+	y | n) ;;
+	*) log_fatal "Invalid ROUTE_INTERNET value: $ROUTE_INTERNET. Use y or n." ;;
+	esac
+	case "$CLIENT_TO_CLIENT" in
+	y | n) ;;
+	*) log_fatal "Invalid CLIENT_TO_CLIENT value: $CLIENT_TO_CLIENT. Use y or n." ;;
+	esac
+	normalize_local_networks
+	local network vpn_network
+	for network in ${LOCAL_NETWORKS//,/ }; do
+		if [[ $network == *.* && $CLIENT_IPV4 != "y" ]]; then
+			log_fatal "The IPv4 local network $network needs IPv4 for clients. Use --client-ipv4 or remove it."
+		fi
+		if [[ $network == *:* && $CLIENT_IPV6 != "y" ]]; then
+			log_fatal "The IPv6 local network $network needs IPv6 for clients. Use --client-ipv6 or remove it."
+		fi
+		while read -r vpn_network; do
+			if [[ -n $vpn_network ]] && cidrs_overlap "$network" "$vpn_network"; then
+				log_fatal "The local network $network overlaps the VPN subnet $vpn_network."
+			fi
+		done < <(vpn_networks)
+	done
+}
+
+# Prints the private networks directly connected to the server, separated by
+# commas. The interactive install suggests them for local network access.
+detect_private_local_networks() {
+	local route network interface detected="" vpn_network overlaps
+	while read -r route; do
+		[[ -n $route && " $route " != *" via "* && $route == *" dev "* ]] || continue
+		network=${route%% *}
+		[[ $network == */* ]] || continue
+		if [[ $network == *.* ]]; then
+			if [[ $CLIENT_IPV4 != "y" ]] || ! is_valid_ipv4_cidr "$network"; then
+				continue
+			fi
+		elif [[ $CLIENT_IPV6 != "y" ]] || ! is_valid_ipv6_cidr "$network"; then
+			continue
+		fi
+		is_private_network "$network" || continue
+		interface=${route#* dev }
+		interface=${interface%% *}
+		[[ $interface == "$SERVER_WG_NIC" ]] && continue
+		overlaps=n
+		while read -r vpn_network; do
+			[[ -n $vpn_network ]] && cidrs_overlap "$network" "$vpn_network" && overlaps=y
+		done < <(vpn_networks)
+		[[ $overlaps == "n" ]] || continue
+		[[ ",$detected," == *",$network,"* ]] || detected="${detected:+$detected,}$network"
+	done < <(
+		ip -4 -o route show type unicast scope link 2>/dev/null
+		ip -6 -o route show type unicast 2>/dev/null
+	)
+	echo "$detected"
+}
+
+# Prints the default AllowedIPs for the access policy. With internet routing,
+# clients send all their traffic through the VPN. Without it, they only send
+# traffic for the VPN subnet, the local networks and the DNS resolvers.
+policy_allowed_ips() {
+	local -a networks=()
+	local network
+	if [[ $ROUTE_INTERNET == "y" ]]; then
+		[[ $CLIENT_IPV4 == "y" ]] && networks+=("$DEFAULT_ALLOWED_IPS_IPV4")
+		[[ $CLIENT_IPV6 == "y" ]] && networks+=("$DEFAULT_ALLOWED_IPS_IPV6")
+	else
+		while read -r network; do
+			[[ -n $network ]] && networks+=("$network")
+		done < <(
+			vpn_networks
+			local_networks_for_family 4
+			dns_hosts_for_family 4
+			local_networks_for_family 6
+			dns_hosts_for_family 6
+		)
+	fi
+	(
+		IFS=','
+		echo "${networks[*]}"
+	)
+}
+
 validate_configuration() {
 	validate_interface_name "$SERVER_WG_NIC"
 	validate_public_interface_name "$SERVER_PUB_NIC"
@@ -662,6 +942,7 @@ validate_configuration() {
 	if [[ -z $ALLOWED_IPS ]]; then
 		log_fatal "AllowedIPs cannot be empty."
 	fi
+	validate_access_policy
 	if [[ -n ${MTU:-} ]]; then
 		validate_mtu "$MTU"
 	fi
@@ -786,6 +1067,17 @@ applyDnsProvider() {
 	fi
 }
 
+# Without internet routing, clients keep their own DNS servers, unless
+# --dns or --dns-primary sets resolvers, for example a resolver on the LAN.
+applyPolicyDns() {
+	if [[ $ROUTE_INTERNET == "n" && -z ${DNS_PROVIDER:-} && -z ${CLIENT_DNS_1:-}${CLIENT_DNS_2:-} ]]; then
+		CLIENT_DNS_1=""
+		CLIENT_DNS_2=""
+		return 0
+	fi
+	applyDnsProvider
+}
+
 set_installation_defaults() {
 	detect_server_network
 
@@ -795,7 +1087,11 @@ set_installation_defaults() {
 	SERVER_WG_IPV6="${SERVER_WG_IPV6:-$DEFAULT_SERVER_WG_IPV6}"
 	CLIENT_IPV4="${CLIENT_IPV4:-y}"
 	CLIENT_IPV6="${CLIENT_IPV6:-y}"
-	applyDnsProvider
+	ROUTE_INTERNET="${ROUTE_INTERNET:-y}"
+	CLIENT_TO_CLIENT="${CLIENT_TO_CLIENT:-n}"
+	LOCAL_NETWORKS="${LOCAL_NETWORKS:-}"
+	validate_access_policy
+	applyPolicyDns
 	CLIENT_NAME="${CLIENT_NAME:-client}"
 	NEW_CLIENT="${NEW_CLIENT:-y}"
 
@@ -817,13 +1113,7 @@ set_installation_defaults() {
 	fi
 
 	if [[ -z ${ALLOWED_IPS:-} ]]; then
-		if [[ $CLIENT_IPV4 == "y" && $CLIENT_IPV6 == "y" ]]; then
-			ALLOWED_IPS="${DEFAULT_ALLOWED_IPS_IPV4},${DEFAULT_ALLOWED_IPS_IPV6}"
-		elif [[ $CLIENT_IPV4 == "y" ]]; then
-			ALLOWED_IPS="$DEFAULT_ALLOWED_IPS_IPV4"
-		else
-			ALLOWED_IPS="$DEFAULT_ALLOWED_IPS_IPV6"
-		fi
+		ALLOWED_IPS=$(policy_allowed_ips)
 	fi
 }
 
@@ -834,14 +1124,14 @@ read_input() {
 	read -r "$@" || log_fatal "No more input to read. Run the script again in an interactive terminal, or use the install options."
 }
 
+# Asks a yes/no question and stores y or n in the variable named by $3. A
+# value already set, for example by an install option, skips the question.
 prompt_yes_no() {
-	local prompt="$1"
-	local default="$2"
-	local -n result_ref="$3"
-
-	until [[ $result_ref =~ ^[yn]$ ]]; do
-		read_input -rp "$prompt [y/n]: " -e -i "$default" result_ref
+	local prompt="$1" default="$2" answer="${!3:-}"
+	until [[ $answer =~ ^[yn]$ ]]; do
+		read_input -rp "$prompt [y/n]: " -e -i "$default" answer
 	done
+	printf -v "$3" '%s' "$answer"
 }
 
 installQuestions() {
@@ -948,56 +1238,80 @@ installQuestions() {
 		fi
 	done
 
-	# --dns and --dns-primary preselect an answer, like the other options
-	local i dns_choice default_dns_choice=1 default_dns_provider
-	if [[ -n ${DNS_PROVIDER:-} ]]; then
-		default_dns_provider=$DNS_PROVIDER
-	elif [[ -n ${CLIENT_DNS_1:-}${CLIENT_DNS_2:-} ]]; then
-		default_dns_provider=custom
-	else
-		default_dns_provider=$DEFAULT_DNS_PROVIDER
-	fi
 	log_menu ""
-	log_prompt "Which DNS resolvers should the clients use?"
-	for i in "${!DNS_PROVIDERS[@]}"; do
-		log_menu "   $((i + 1))) ${DNS_PROVIDER_LABELS[$i]}"
-		[[ ${DNS_PROVIDERS[$i]} == "$default_dns_provider" ]] && default_dns_choice=$((i + 1))
-	done
-	until [[ $dns_choice =~ ^[0-9]+$ ]] && ((dns_choice >= 1 && dns_choice <= ${#DNS_PROVIDERS[@]})); do
-		read_input -rp "DNS [1-${#DNS_PROVIDERS[@]}]: " -e -i "$default_dns_choice" dns_choice
-	done
-	DNS_PROVIDER=${DNS_PROVIDERS[$((dns_choice - 1))]}
-	if [[ $DNS_PROVIDER == "custom" ]]; then
+	log_prompt "Which networks should clients be able to reach through the VPN?"
+	prompt_yes_no "Route client internet traffic through the VPN?" y ROUTE_INTERNET
+	prompt_yes_no "Allow clients to reach each other?" n CLIENT_TO_CLIENT
+	local local_network_access=""
+	[[ -n ${LOCAL_NETWORKS:-} ]] && local_network_access=y
+	prompt_yes_no "Allow clients to reach networks on the server's side, such as a home LAN?" n local_network_access
+	if [[ $local_network_access == "y" ]]; then
+		log_prompt "Enter the networks as comma-separated CIDRs. The suggestion lists the private"
+		log_prompt "networks connected to this server. Remove the ones clients shouldn't reach."
+		local suggested_networks
+		suggested_networks=$(detect_private_local_networks)
 		while true; do
-			read_input -rp "Primary DNS resolver: " -e -i "${CLIENT_DNS_1:-}" CLIENT_DNS_1
-			if is_valid_dns "$CLIENT_DNS_1" && [[ -n $CLIENT_DNS_1 ]]; then
-				break
-			fi
-		done
-		while true; do
-			read_input -rp "Secondary DNS resolver (optional): " -e -i "${CLIENT_DNS_2:-}" CLIENT_DNS_2
-			if is_valid_dns "$CLIENT_DNS_2"; then
+			read_input -rp "Local networks: " -e -i "${LOCAL_NETWORKS:-$suggested_networks}" LOCAL_NETWORKS
+			# validate_access_policy prints the problem and fails in the subshell.
+			if [[ -n $LOCAL_NETWORKS ]] && (validate_access_policy); then
 				break
 			fi
 		done
 	else
-		CLIENT_DNS_1=""
-		CLIENT_DNS_2=""
+		LOCAL_NETWORKS=""
 	fi
-	applyDnsProvider
+	validate_access_policy
+
+	if [[ $ROUTE_INTERNET == "y" ]]; then
+		# --dns and --dns-primary preselect an answer, like the other options
+		local i dns_choice default_dns_choice=1 default_dns_provider
+		if [[ -n ${DNS_PROVIDER:-} ]]; then
+			default_dns_provider=$DNS_PROVIDER
+		elif [[ -n ${CLIENT_DNS_1:-}${CLIENT_DNS_2:-} ]]; then
+			default_dns_provider=custom
+		else
+			default_dns_provider=$DEFAULT_DNS_PROVIDER
+		fi
+		log_menu ""
+		log_prompt "Which DNS resolvers should the clients use?"
+		for i in "${!DNS_PROVIDERS[@]}"; do
+			log_menu "   $((i + 1))) ${DNS_PROVIDER_LABELS[$i]}"
+			[[ ${DNS_PROVIDERS[$i]} == "$default_dns_provider" ]] && default_dns_choice=$((i + 1))
+		done
+		until [[ $dns_choice =~ ^[0-9]+$ ]] && ((dns_choice >= 1 && dns_choice <= ${#DNS_PROVIDERS[@]})); do
+			read_input -rp "DNS [1-${#DNS_PROVIDERS[@]}]: " -e -i "$default_dns_choice" dns_choice
+		done
+		DNS_PROVIDER=${DNS_PROVIDERS[$((dns_choice - 1))]}
+		if [[ $DNS_PROVIDER == "custom" ]]; then
+			while true; do
+				read_input -rp "Primary DNS resolver: " -e -i "${CLIENT_DNS_1:-}" CLIENT_DNS_1
+				if is_valid_dns "$CLIENT_DNS_1" && [[ -n $CLIENT_DNS_1 ]]; then
+					break
+				fi
+			done
+			while true; do
+				read_input -rp "Secondary DNS resolver (optional): " -e -i "${CLIENT_DNS_2:-}" CLIENT_DNS_2
+				if is_valid_dns "$CLIENT_DNS_2"; then
+					break
+				fi
+			done
+		else
+			CLIENT_DNS_1=""
+			CLIENT_DNS_2=""
+		fi
+		applyDnsProvider
+	else
+		# Clients keep their own DNS servers, unless --dns or --dns-primary
+		# sets resolvers.
+		applyPolicyDns
+	fi
 
 	local default_allowed_ips
-	if [[ $CLIENT_IPV4 == "y" && $CLIENT_IPV6 == "y" ]]; then
-		default_allowed_ips="${DEFAULT_ALLOWED_IPS_IPV4},${DEFAULT_ALLOWED_IPS_IPV6}"
-	elif [[ $CLIENT_IPV4 == "y" ]]; then
-		default_allowed_ips="$DEFAULT_ALLOWED_IPS_IPV4"
-	else
-		default_allowed_ips="$DEFAULT_ALLOWED_IPS_IPV6"
-	fi
+	default_allowed_ips=$(policy_allowed_ips)
 	while true; do
 		log_menu ""
-		log_prompt "WireGuard uses AllowedIPs to determine what is routed over the VPN."
-		log_prompt "${DEFAULT_ALLOWED_IPS_IPV4},${DEFAULT_ALLOWED_IPS_IPV6} routes all IPv4 and IPv6 client traffic through the VPN."
+		log_prompt "WireGuard uses AllowedIPs to determine what clients send through the VPN."
+		log_prompt "The default follows the answers above. The server firewall applies them either way."
 		read_input -rp "Allowed IPs list for generated clients: " -e -i "${ALLOWED_IPS:-$default_allowed_ips}" ALLOWED_IPS
 		if [[ -n $ALLOWED_IPS ]]; then
 			break
@@ -1047,6 +1361,9 @@ writeParams() {
 			CLIENT_DNS_1 \
 			CLIENT_DNS_2 \
 			ALLOWED_IPS \
+			ROUTE_INTERNET \
+			CLIENT_TO_CLIENT \
+			LOCAL_NETWORKS \
 			MTU \
 			FIREWALL_BACKEND \
 			FIREWALLD_PORT_ZONE; do
@@ -1108,6 +1425,142 @@ iptablesRule() {
 	echo "$cmd -C $* 2>/dev/null || $cmd $action $*"
 }
 
+# Prints the VPN subnet of one IP version (4 or 6).
+vpn_network_for_family() {
+	if [[ $1 == "4" ]]; then
+		echo "$(get_ipv4_network "$SERVER_WG_IPV4")/24"
+	else
+		echo "$(get_ipv6_network "$SERVER_WG_IPV6")/64"
+	fi
+}
+
+# Prints the protected ranges of one IP version, one per line.
+protected_networks_for_family() {
+	if [[ $1 == "4" ]]; then
+		printf '%s\n' "${PROTECTED_IPV4_NETWORKS[@]}"
+	else
+		printf '%s\n' "${PROTECTED_IPV6_NETWORKS[@]}"
+	fi
+}
+
+# The iptables chain that applies the access policy to traffic from clients.
+iptablesPolicyChain() {
+	echo "wireguard-${SERVER_WG_NIC}"
+}
+
+# Prints the iptables commands of the access policy for one IP version.
+# Traffic from clients goes through a dedicated chain, which the script
+# rebuilds, so running it again doesn't add rules twice.
+iptablesPolicyRules() {
+	local family="$1" cmd=iptables chain vpn_network network
+	[[ $family == "6" ]] && cmd=ip6tables
+	chain=$(iptablesPolicyChain)
+	vpn_network=$(vpn_network_for_family "$family")
+
+	echo "$cmd -N $chain 2>/dev/null || true"
+	echo "$cmd -F $chain"
+	while read -r network; do
+		[[ -n $network ]] && echo "$cmd -A $chain -d $network -j ACCEPT"
+	done < <(local_networks_for_family "$family")
+	while read -r network; do
+		if [[ -n $network ]]; then
+			echo "$cmd -A $chain -d $network -p udp --dport 53 -j ACCEPT"
+			echo "$cmd -A $chain -d $network -p tcp --dport 53 -j ACCEPT"
+		fi
+	done < <(dns_hosts_for_family "$family")
+	if [[ $CLIENT_TO_CLIENT == "y" ]]; then
+		echo "$cmd -A $chain -d $vpn_network -j ACCEPT"
+	else
+		echo "$cmd -A $chain -d $vpn_network -j REJECT"
+	fi
+	if [[ $ROUTE_INTERNET == "y" ]]; then
+		while read -r network; do
+			echo "$cmd -A $chain -d $network -j REJECT"
+		done < <(protected_networks_for_family "$family")
+		echo "$cmd -A $chain -j ACCEPT"
+	else
+		echo "$cmd -A $chain -j REJECT"
+	fi
+	iptablesRule "$cmd" -I FORWARD -i "$SERVER_WG_NIC" -j "$chain"
+	# Inserted last, so replies are accepted before the policy chain.
+	iptablesRule "$cmd" -I FORWARD -o "$SERVER_WG_NIC" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+	if [[ $ROUTE_INTERNET == "y" ]]; then
+		iptablesRule "$cmd -t nat" -A POSTROUTING -s "$vpn_network" -o "$SERVER_PUB_NIC" -j MASQUERADE
+	fi
+	while read -r network; do
+		[[ -n $network ]] && iptablesRule "$cmd -t nat" -A POSTROUTING -s "$vpn_network" -d "$network" -j MASQUERADE
+	done < <(
+		local_networks_for_family "$family"
+		dns_hosts_for_family "$family"
+	)
+}
+
+iptablesPolicyRemoveRules() {
+	local family="$1" cmd=iptables chain vpn_network network
+	[[ $family == "6" ]] && cmd=ip6tables
+	chain=$(iptablesPolicyChain)
+	vpn_network=$(vpn_network_for_family "$family")
+
+	echo "$cmd -D FORWARD -i ${SERVER_WG_NIC} -j $chain 2>/dev/null || true"
+	echo "$cmd -D FORWARD -o ${SERVER_WG_NIC} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true"
+	echo "$cmd -F $chain 2>/dev/null || true"
+	echo "$cmd -X $chain 2>/dev/null || true"
+	if [[ $ROUTE_INTERNET == "y" ]]; then
+		echo "$cmd -t nat -D POSTROUTING -s $vpn_network -o ${SERVER_PUB_NIC} -j MASQUERADE 2>/dev/null || true"
+	fi
+	while read -r network; do
+		[[ -n $network ]] && echo "$cmd -t nat -D POSTROUTING -s $vpn_network -d $network -j MASQUERADE 2>/dev/null || true"
+	done < <(
+		local_networks_for_family "$family"
+		dns_hosts_for_family "$family"
+	)
+}
+
+# Prints the nft commands of the access policy for one IP version. The final
+# accept or reject comes after both versions.
+nftablesPolicyRules() {
+	local family="$1" table="$2" match=ip vpn_network network protected
+	[[ $family == "6" ]] && match=ip6
+	vpn_network=$(vpn_network_for_family "$family")
+	local rule="nft add rule inet ${table} forward iifname \"${SERVER_WG_NIC}\" ${match} daddr"
+
+	while read -r network; do
+		[[ -n $network ]] && echo "$rule $network accept"
+	done < <(local_networks_for_family "$family")
+	while read -r network; do
+		[[ -n $network ]] && echo "nft 'add rule inet ${table} forward iifname \"${SERVER_WG_NIC}\" ${match} daddr $network meta l4proto { tcp, udp } th dport 53 accept'"
+	done < <(dns_hosts_for_family "$family")
+	if [[ $CLIENT_TO_CLIENT == "y" ]]; then
+		echo "$rule $vpn_network accept"
+	else
+		echo "$rule $vpn_network reject"
+	fi
+	if [[ $ROUTE_INTERNET == "y" ]]; then
+		protected=""
+		while read -r network; do
+			protected="${protected:+$protected, }$network"
+		done < <(protected_networks_for_family "$family")
+		echo "nft 'add rule inet ${table} forward iifname \"${SERVER_WG_NIC}\" ${match} daddr { ${protected} } reject'"
+	fi
+}
+
+nftablesNatRules() {
+	local family="$1" table="$2" match=ip vpn_network network
+	[[ $family == "6" ]] && match=ip6
+	vpn_network=$(vpn_network_for_family "$family")
+	echo "nft add table ${match} ${table}"
+	echo "nft 'add chain ${match} ${table} postrouting { type nat hook postrouting priority 100; policy accept; }'"
+	if [[ $ROUTE_INTERNET == "y" ]]; then
+		echo "nft add rule ${match} ${table} postrouting ${match} saddr ${vpn_network} oifname \"${SERVER_PUB_NIC}\" masquerade"
+	fi
+	while read -r network; do
+		[[ -n $network ]] && echo "nft add rule ${match} ${table} postrouting ${match} saddr ${vpn_network} ${match} daddr ${network} masquerade"
+	done < <(
+		local_networks_for_family "$family"
+		dns_hosts_for_family "$family"
+	)
+}
+
 createFirewallScripts() {
 	local add_rules="${WG_DIR}/add-${SERVER_WG_NIC}-rules.sh"
 	local rm_rules="${WG_DIR}/rm-${SERVER_WG_NIC}-rules.sh"
@@ -1131,33 +1584,35 @@ createFirewallScripts() {
 		done
 		;;
 	nftables)
-		cat >"$add_rules" <<-EOF
-			#!/bin/sh
-			set -e
-			nft delete table inet ${table_name} 2>/dev/null || true
-			nft delete table ip ${nat_table_name} 2>/dev/null || true
-			nft delete table ip6 ${nat_table_name} 2>/dev/null || true
-			nft add table inet ${table_name}
-			nft 'add chain inet ${table_name} input { type filter hook input priority 0; policy accept; }'
-			nft 'add chain inet ${table_name} forward { type filter hook forward priority 0; policy accept; }'
-			nft add rule inet ${table_name} input iifname "${SERVER_PUB_NIC}" udp dport ${SERVER_PORT} accept
-			nft add rule inet ${table_name} forward iifname "${SERVER_WG_NIC}" accept
-			nft add rule inet ${table_name} forward oifname "${SERVER_WG_NIC}" accept
-		EOF
-		if [[ $CLIENT_IPV4 == "y" ]]; then
-			cat >>"$add_rules" <<-EOF
-				nft add table ip ${nat_table_name}
-				nft 'add chain ip ${nat_table_name} postrouting { type nat hook postrouting priority 100; policy accept; }'
-				nft add rule ip ${nat_table_name} postrouting ip saddr ${ipv4_network}/24 oifname "${SERVER_PUB_NIC}" masquerade
-			EOF
-		fi
-		if [[ $CLIENT_IPV6 == "y" ]]; then
-			cat >>"$add_rules" <<-EOF
-				nft add table ip6 ${nat_table_name}
-				nft 'add chain ip6 ${nat_table_name} postrouting { type nat hook postrouting priority 100; policy accept; }'
-				nft add rule ip6 ${nat_table_name} postrouting ip6 saddr ${ipv6_network}/64 oifname "${SERVER_PUB_NIC}" masquerade
-			EOF
-		fi
+		{
+			echo "#!/bin/sh"
+			echo "set -e"
+			echo "nft delete table inet ${table_name} 2>/dev/null || true"
+			echo "nft delete table ip ${nat_table_name} 2>/dev/null || true"
+			echo "nft delete table ip6 ${nat_table_name} 2>/dev/null || true"
+			echo "nft add table inet ${table_name}"
+			echo "nft 'add chain inet ${table_name} input { type filter hook input priority 0; policy accept; }'"
+			echo "nft 'add chain inet ${table_name} forward { type filter hook forward priority 0; policy accept; }'"
+			echo "nft add rule inet ${table_name} input iifname \"${SERVER_PUB_NIC}\" udp dport ${SERVER_PORT} accept"
+			if [[ $CLIENT_IPV4 == "y" ]]; then
+				nftablesPolicyRules 4 "$table_name"
+			fi
+			if [[ $CLIENT_IPV6 == "y" ]]; then
+				nftablesPolicyRules 6 "$table_name"
+			fi
+			if [[ $ROUTE_INTERNET == "y" ]]; then
+				echo "nft add rule inet ${table_name} forward iifname \"${SERVER_WG_NIC}\" accept"
+			else
+				echo "nft add rule inet ${table_name} forward iifname \"${SERVER_WG_NIC}\" reject"
+			fi
+			echo "nft add rule inet ${table_name} forward oifname \"${SERVER_WG_NIC}\" ct state established,related accept"
+			if [[ $CLIENT_IPV4 == "y" ]]; then
+				nftablesNatRules 4 "$nat_table_name"
+			fi
+			if [[ $CLIENT_IPV6 == "y" ]]; then
+				nftablesNatRules 6 "$nat_table_name"
+			fi
+		} >"$add_rules"
 		cat >"$rm_rules" <<-EOF
 			#!/bin/sh
 			nft delete table inet ${table_name} 2>/dev/null || true
@@ -1170,34 +1625,23 @@ createFirewallScripts() {
 			echo "#!/bin/sh"
 			echo "set -e"
 			iptablesRule iptables -I INPUT -i "$SERVER_PUB_NIC" -p udp --dport "$SERVER_PORT" -j ACCEPT
-			iptablesRule iptables -I FORWARD -i "$SERVER_WG_NIC" -j ACCEPT
-			iptablesRule iptables -I FORWARD -o "$SERVER_WG_NIC" -j ACCEPT
 			if [[ $CLIENT_IPV4 == "y" ]]; then
-				iptablesRule "iptables -t nat" -A POSTROUTING -s "${ipv4_network}/24" -o "$SERVER_PUB_NIC" -j MASQUERADE
+				iptablesPolicyRules 4
 			fi
 			if [[ $CLIENT_IPV6 == "y" ]]; then
-				iptablesRule ip6tables -I FORWARD -i "$SERVER_WG_NIC" -j ACCEPT
-				iptablesRule ip6tables -I FORWARD -o "$SERVER_WG_NIC" -j ACCEPT
-				iptablesRule "ip6tables -t nat" -A POSTROUTING -s "${ipv6_network}/64" -o "$SERVER_PUB_NIC" -j MASQUERADE
+				iptablesPolicyRules 6
 			fi
 		} >"$add_rules"
-
-		cat >"$rm_rules" <<-EOF
-			#!/bin/sh
-			iptables -D INPUT -i ${SERVER_PUB_NIC} -p udp --dport ${SERVER_PORT} -j ACCEPT 2>/dev/null || true
-			iptables -D FORWARD -i ${SERVER_WG_NIC} -j ACCEPT 2>/dev/null || true
-			iptables -D FORWARD -o ${SERVER_WG_NIC} -j ACCEPT 2>/dev/null || true
-		EOF
-		if [[ $CLIENT_IPV4 == "y" ]]; then
-			echo "iptables -t nat -D POSTROUTING -s ${ipv4_network}/24 -o ${SERVER_PUB_NIC} -j MASQUERADE 2>/dev/null || true" >>"$rm_rules"
-		fi
-		if [[ $CLIENT_IPV6 == "y" ]]; then
-			{
-				echo "ip6tables -D FORWARD -i ${SERVER_WG_NIC} -j ACCEPT 2>/dev/null || true"
-				echo "ip6tables -D FORWARD -o ${SERVER_WG_NIC} -j ACCEPT 2>/dev/null || true"
-				echo "ip6tables -t nat -D POSTROUTING -s ${ipv6_network}/64 -o ${SERVER_PUB_NIC} -j MASQUERADE 2>/dev/null || true"
-			} >>"$rm_rules"
-		fi
+		{
+			echo "#!/bin/sh"
+			echo "iptables -D INPUT -i ${SERVER_PUB_NIC} -p udp --dport ${SERVER_PORT} -j ACCEPT 2>/dev/null || true"
+			if [[ $CLIENT_IPV4 == "y" ]]; then
+				iptablesPolicyRemoveRules 4
+			fi
+			if [[ $CLIENT_IPV6 == "y" ]]; then
+				iptablesPolicyRemoveRules 6
+			fi
+		} >"$rm_rules"
 		;;
 	esac
 
@@ -1227,18 +1671,57 @@ configureFirewalld() {
 	run_cmd_fatal "Creating firewalld policy ${FIREWALLD_POLICY}" firewall-cmd --permanent --new-policy="$FIREWALLD_POLICY"
 	run_cmd_fatal "Setting firewalld policy ingress zone" firewall-cmd --permanent --policy="$FIREWALLD_POLICY" --add-ingress-zone="$FIREWALLD_ZONE"
 	run_cmd_fatal "Setting firewalld policy egress zones" firewall-cmd --permanent --policy="$FIREWALLD_POLICY" --add-egress-zone=ANY
-	run_cmd_fatal "Allowing traffic forwarded from clients" firewall-cmd --permanent --policy="$FIREWALLD_POLICY" --set-target=ACCEPT
-	# Clients can reach the server itself. Traffic between clients isn't
-	# masqueraded, so clients see each other's VPN addresses.
+	# Traffic the rules below don't accept is rejected.
+	run_cmd_fatal "Setting firewalld policy target" firewall-cmd --permanent --policy="$FIREWALLD_POLICY" --set-target=REJECT
+	# Clients can reach the server itself.
 	if [[ $CLIENT_IPV4 == "y" ]]; then
 		run_cmd_fatal "Allowing IPv4 clients to reach the server" firewall-cmd --permanent --zone="$FIREWALLD_ZONE" --add-rich-rule="rule family=ipv4 source address=${ipv4_network}/24 accept"
-		run_cmd_fatal "Adding IPv4 NAT" firewall-cmd --permanent --policy="$FIREWALLD_POLICY" --add-rich-rule="rule family=ipv4 source address=${ipv4_network}/24 destination not address=${ipv4_network}/24 masquerade"
+		firewalldPolicyRules 4
 	fi
 	if [[ $CLIENT_IPV6 == "y" ]]; then
 		run_cmd_fatal "Allowing IPv6 clients to reach the server" firewall-cmd --permanent --zone="$FIREWALLD_ZONE" --add-rich-rule="rule family=ipv6 source address=${ipv6_network}/64 accept"
-		run_cmd_fatal "Adding IPv6 NAT" firewall-cmd --permanent --policy="$FIREWALLD_POLICY" --add-rich-rule="rule family=ipv6 source address=${ipv6_network}/64 destination not address=${ipv6_network}/64 masquerade"
+		firewalldPolicyRules 6
 	fi
 	run_cmd_fatal "Reloading firewalld" firewall-cmd --reload
+}
+
+# Adds the access policy rules of one IP version to the firewalld policy.
+# Rules with a lower priority apply first.
+firewalldPolicyRules() {
+	local family="$1" name=ipv4 vpn_network network
+	[[ $family == "6" ]] && name=ipv6
+	vpn_network=$(vpn_network_for_family "$family")
+	local policy=(firewall-cmd --permanent --policy="$FIREWALLD_POLICY")
+
+	while read -r network; do
+		[[ -n $network ]] || continue
+		run_cmd_fatal "Allowing local network $network" "${policy[@]}" --add-rich-rule="rule priority=-300 family=$name destination address=$network accept"
+		if [[ $ROUTE_INTERNET != "y" ]]; then
+			run_cmd_fatal "Adding NAT for local network $network" "${policy[@]}" --add-rich-rule="rule family=$name source address=$vpn_network destination address=$network masquerade"
+		fi
+	done < <(local_networks_for_family "$family")
+	while read -r network; do
+		[[ -n $network ]] || continue
+		run_cmd_fatal "Allowing DNS resolver $network" "${policy[@]}" --add-rich-rule="rule priority=-300 family=$name destination address=$network port port=53 protocol=udp accept"
+		run_cmd_fatal "Allowing DNS resolver $network over TCP" "${policy[@]}" --add-rich-rule="rule priority=-300 family=$name destination address=$network port port=53 protocol=tcp accept"
+		if [[ $ROUTE_INTERNET != "y" ]]; then
+			run_cmd_fatal "Adding NAT for DNS resolver $network" "${policy[@]}" --add-rich-rule="rule family=$name source address=$vpn_network destination address=$network masquerade"
+		fi
+	done < <(dns_hosts_for_family "$family")
+	if [[ $CLIENT_TO_CLIENT == "y" ]]; then
+		run_cmd_fatal "Allowing traffic between $name clients" "${policy[@]}" --add-rich-rule="rule priority=-300 family=$name destination address=$vpn_network accept"
+	else
+		run_cmd_fatal "Blocking traffic between $name clients" "${policy[@]}" --add-rich-rule="rule priority=-250 family=$name destination address=$vpn_network reject"
+	fi
+	if [[ $ROUTE_INTERNET == "y" ]]; then
+		while read -r network; do
+			run_cmd_fatal "Blocking $network" "${policy[@]}" --add-rich-rule="rule priority=-200 family=$name destination address=$network reject"
+		done < <(protected_networks_for_family "$family")
+		run_cmd_fatal "Allowing $name internet access" "${policy[@]}" --add-rich-rule="rule priority=-100 family=$name accept"
+		# Traffic between clients isn't masqueraded, so clients see each
+		# other's VPN addresses.
+		run_cmd_fatal "Adding $name NAT" "${policy[@]}" --add-rich-rule="rule family=$name source address=$vpn_network destination not address=$vpn_network masquerade"
+	fi
 }
 
 # Removes the permanent firewalld configuration that configureFirewalld adds.
@@ -1736,7 +2219,9 @@ newClient() {
 		echo "[Interface]"
 		echo "PrivateKey = $CLIENT_PRIV_KEY"
 		echo "Address = $(buildClientAddressList)"
-		echo "DNS = $(buildDnsList)"
+		if [[ -n ${CLIENT_DNS_1:-} ]]; then
+			echo "DNS = $(buildDnsList)"
+		fi
 		if [[ -n ${MTU:-} ]]; then
 			echo "MTU = $MTU"
 		else
@@ -2256,6 +2741,27 @@ cmd_install() {
 		--dns-secondary)
 			[[ -z ${2:-} ]] && log_fatal "--dns-secondary requires an argument"
 			CLIENT_DNS_2="$2"
+			shift 2
+			;;
+		--route-internet)
+			ROUTE_INTERNET=y
+			shift
+			;;
+		--no-route-internet)
+			ROUTE_INTERNET=n
+			shift
+			;;
+		--client-to-client)
+			CLIENT_TO_CLIENT=y
+			shift
+			;;
+		--no-client-to-client)
+			CLIENT_TO_CLIENT=n
+			shift
+			;;
+		--local-network)
+			[[ -z ${2:-} ]] && log_fatal "--local-network requires an argument"
+			LOCAL_NETWORKS="${LOCAL_NETWORKS:+$LOCAL_NETWORKS,}$2"
 			shift 2
 			;;
 		--allowed-ips)

@@ -11,7 +11,6 @@ WG_INTERFACE=${WG_INTERFACE:-testclient}
 REVOKEE_INTERFACE=${REVOKEE_INTERFACE:-revokee}
 CLIENT_IPV6=${CLIENT_IPV6:-n}
 FULL_TUNNEL_TEST=${FULL_TUNNEL_TEST:-n}
-FULL_TUNNEL_IPV4=${FULL_TUNNEL_IPV4:-172.29.0.30}
 DNS_TEST_NAME=${DNS_TEST_NAME:-one.one.one.one}
 
 echo "=== WireGuard client E2E ==="
@@ -122,15 +121,40 @@ for server in $dns_servers; do
 done
 echo "/etc/resolv.conf uses the tunnel DNS servers: $dns_servers"
 
-if [[ $FULL_TUNNEL_TEST == "y" ]]; then
-	echo "Checking full-tunnel NAT connectivity..."
-	if ! ping_retry "$FULL_TUNNEL_IPV4"; then
-		echo "Could not reach $FULL_TUNNEL_IPV4 through full-tunnel NAT." >&2
-		dump_network
-		exit 1
+# The server lists the hosts behind it and whether its access policy lets
+# clients reach them: another client, a LAN host and an internet host. A
+# blocked host must be rejected by the server firewall, which answers with an
+# ICMP error. A lost packet could have other causes.
+echo "Checking the access policy..."
+while read -r name address expected; do
+	ping_args=()
+	server_address=$WG_SERVER_IPV4
+	if [[ $address == *:* ]]; then
+		ping_args=(-6)
+		server_address=$WG_SERVER_IPV6
 	fi
-	echo "Full-tunnel NAT ping succeeded."
+	if [[ $expected == "allowed" ]]; then
+		if ! ping_retry "${ping_args[@]}" "$address"; then
+			echo "The access policy should allow $name ($address), but it isn't reachable." >&2
+			dump_network
+			exit 1
+		fi
+	else
+		ping_output=$(ping "${ping_args[@]}" -c 2 -W 2 "$address" 2>&1 || true)
+		if grep -q ' bytes from ' <<<"$ping_output"; then
+			echo "The access policy should block $name ($address), but it is reachable." >&2
+			exit 1
+		fi
+		if ! grep -q "^From ${server_address} " <<<"$ping_output"; then
+			echo "The server firewall didn't reject the ping to $name ($address):" >&2
+			echo "$ping_output" >&2
+			exit 1
+		fi
+	fi
+	echo "$name ($address): $expected"
+done </shared/policy-expectations
 
+if [[ $FULL_TUNNEL_TEST == "y" ]]; then
 	# All traffic goes through the tunnel, so this query reaches the
 	# client's DNS servers through the server's NAT.
 	echo "Resolving $DNS_TEST_NAME through the tunnel..."

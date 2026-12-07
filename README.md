@@ -61,11 +61,31 @@ Run the script again to add or remove clients. You can also use the subcommand i
 ./wireguard-install.sh server status
 ```
 
+## Access policies
+
+By default, clients send all their internet traffic through the VPN, can't reach each other, and can't reach private networks on the server's side, such as a home LAN, a cloud VPC or a cloud metadata service. Three install options change this:
+
+- `--client-to-client`: clients can reach each other's VPN addresses.
+- `--local-network <CIDR>`: clients can reach a network on the server's side, such as `192.168.1.0/24`. Repeat it for more networks. The server masquerades this traffic, so devices on that network see it coming from the server.
+- `--no-route-internet`: clients only send traffic for the VPN subnet and the local networks through the VPN. They keep their own DNS servers, unless you pass `--dns` or `--dns-primary`.
+
+```bash
+# Home VPN: reach the home LAN, without sending internet traffic through the VPN
+./wireguard-install.sh install --no-route-internet --local-network 192.168.1.0/24
+
+# Let clients reach each other
+./wireguard-install.sh install --client-to-client
+```
+
+The interactive installer asks the same questions. When you allow local network access, it suggests the private networks connected to the server. Check the list, because it can include container or cloud networks.
+
+The server firewall applies the policy, whatever a client puts in its `AllowedIPs`. With internet routing, it blocks `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7` and `fe80::/10`, except the local networks. Clients can always reach the server itself, and the DNS servers they are configured with. The policy is set at install: to change it, reinstall.
+
 The script doesn't install `resolvconf`, because the server configuration has no `DNS =` line. If you add one to `/etc/wireguard/wg0.conf`, or use a client configuration on the server, install `resolvconf` (or `systemd-resolved`) first. Otherwise `wg-quick` fails with `resolvconf: command not found`.
 
 ## FAQ
 
-The [FAQ](FAQ.md) covers client setup, using one config per device, keeping access to the local network, MTU problems, blocked networks, moving to a new server, and Alpine Linux.
+The [FAQ](FAQ.md) covers client setup, using one config per device, keeping access to the local network, reaching the server's LAN, MTU problems, blocked networks, moving to a new server, and Alpine Linux.
 
 ## Providers
 

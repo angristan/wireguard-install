@@ -43,6 +43,14 @@ On Windows, a config with `0.0.0.0/0` or `::/0` turns on the app's kill switch, 
 
 ---
 
+**Q:** How can clients reach my home LAN, or each other?
+
+**A:** By default, the server blocks both. Install with `--local-network 192.168.1.0/24` to let clients reach a network on the server's side, and with `--client-to-client` to let them reach each other. See [Access policies](README.md#access-policies).
+
+This is about networks on the server's side. To keep access to the client's own network, see the previous question.
+
+---
+
 **Q:** The VPN connects, but some websites don't load or hang.
 
 **A:** The packets may be too large for a network between the client and the server, for example with PPPoE or a mobile network. Lower the MTU in the client config, in the `[Interface]` section:

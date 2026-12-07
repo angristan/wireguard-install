@@ -84,7 +84,7 @@ RUN if command -v systemctl >/dev/null; then \
 			'[Service]' \
 			'Type=oneshot' \
 			'Environment=HOME=/root' \
-			'PassEnvironment=CLIENT_IPV6 FULL_TUNNEL_TEST FIREWALL_BACKEND_OVERRIDE WG_ENDPOINT INTERACTIVE_INSTALL EXPECTED_FIREWALL_BACKEND' \
+			'PassEnvironment=CLIENT_IPV6 FULL_TUNNEL_TEST FIREWALL_BACKEND_OVERRIDE WG_ENDPOINT INTERACTIVE_INSTALL EXPECTED_FIREWALL_BACKEND ACCESS_POLICY' \
 			'WorkingDirectory=/root' \
 			'ExecStart=/opt/e2e/server-entrypoint.sh' \
 			'RemainAfterExit=yes' \
