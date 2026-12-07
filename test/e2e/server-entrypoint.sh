@@ -52,8 +52,8 @@ firewall_snapshot() {
 			nft list ruleset || true
 		fi
 		if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
-			firewall-cmd --list-all || true
-			firewall-cmd --list-rich-rules || true
+			firewall-cmd --list-all-zones || true
+			firewall-cmd --list-all-policies || true
 		fi
 	} 2>/dev/null | sed -E 's/counter packets [0-9]+ bytes [0-9]+/counter/'
 }
@@ -185,14 +185,7 @@ wg show "$WG_INTERFACE"
 ip address show "$WG_INTERFACE"
 
 echo "Checking firewall rules..."
-add_rules="/etc/wireguard/add-${WG_INTERFACE}-rules.sh"
-if grep -q firewall-cmd "$add_rules"; then
-	firewall_backend=firewalld
-elif grep -q '^nft ' "$add_rules"; then
-	firewall_backend=nftables
-else
-	firewall_backend=iptables
-fi
+firewall_backend=$(sed -n 's/^FIREWALL_BACKEND=//p' /etc/wireguard/params)
 echo "Firewall backend: $firewall_backend"
 if [[ -n $EXPECTED_FIREWALL_BACKEND && $firewall_backend != "$EXPECTED_FIREWALL_BACKEND" ]]; then
 	echo "Expected the $EXPECTED_FIREWALL_BACKEND firewall backend, got $firewall_backend" >&2
@@ -206,9 +199,12 @@ if ! grep -Fq "${WG_SERVER_IPV4%.*}." /tmp/firewall-before; then
 fi
 # Restarting the service must not duplicate or lose rules. Neither must
 # running the add script while the rules exist, as when saved rules are
-# restored at boot (#578).
+# restored at boot (#578), or reloading firewalld (#314).
 restart_wireguard
 "/etc/wireguard/add-${WG_INTERFACE}-rules.sh"
+if [[ $firewall_backend == "firewalld" ]]; then
+	firewall-cmd --reload
+fi
 firewall_snapshot >/tmp/firewall-after
 # Minimal images do not ship diff.
 if [[ $(</tmp/firewall-before) != "$(</tmp/firewall-after)" ]]; then
