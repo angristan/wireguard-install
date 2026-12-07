@@ -14,6 +14,17 @@ readonly DEFAULT_SERVER_WG_IPV4="10.66.66.1"
 readonly DEFAULT_SERVER_WG_IPV6="fd42:42:42::1"
 readonly DEFAULT_CLIENT_DNS_1="1.1.1.1"
 readonly DEFAULT_CLIENT_DNS_2="1.0.0.1"
+readonly DEFAULT_DNS_PROVIDER="cloudflare"
+DNS_PROVIDERS=(cloudflare quad9 quad9-unfiltered google opendns adguard custom)
+DNS_PROVIDER_LABELS=(
+	"Cloudflare (anycast: worldwide)"
+	"Quad9 (anycast: worldwide except France, blocks malicious domains)"
+	"Quad9 unfiltered (anycast: worldwide except France)"
+	"Google (anycast: worldwide)"
+	"OpenDNS (anycast: worldwide except France and Portugal)"
+	"AdGuard DNS (anycast: worldwide, blocks ads and trackers)"
+	"Custom"
+)
 readonly DEFAULT_ALLOWED_IPS_IPV4="0.0.0.0/0"
 readonly DEFAULT_ALLOWED_IPS_IPV6="::/0"
 readonly MAX_INTERFACE_NAME_LENGTH=15
@@ -214,8 +225,11 @@ show_install_help() {
 			--no-client-ipv6        Disable IPv6 client addressing
 			--port <num>            WireGuard UDP port
 			--port-random           Use a random port (49152-65535)
-			--dns-primary <addr>    Primary client DNS resolver (default: 1.1.1.1)
-			--dns-secondary <addr>  Secondary client DNS resolver (default: 1.0.0.1)
+			--dns <provider>        Client DNS provider (default: cloudflare)
+			                        Providers: cloudflare, quad9, quad9-unfiltered,
+			                        google, opendns, adguard, custom
+			--dns-primary <addr>    Custom primary DNS resolver (implies --dns custom)
+			--dns-secondary <addr>  Custom secondary DNS resolver (optional)
 			--allowed-ips <list>    AllowedIPs for generated clients
 			--mtu <size>            WireGuard MTU (576-65535)
 			--client <name>         Initial client name (default: client)
@@ -225,6 +239,8 @@ show_install_help() {
 		Examples:
 			$SCRIPT_NAME install
 			$SCRIPT_NAME install --endpoint vpn.example.com --port 51820
+			$SCRIPT_NAME install --dns adguard
+			$SCRIPT_NAME install --dns-primary 10.0.0.53
 			$SCRIPT_NAME install --no-client-ipv6 --client alice --output /tmp/alice.conf
 			$SCRIPT_NAME install -i
 	EOF
@@ -721,6 +737,53 @@ has_ipv6_connectivity() {
 	"${ping_cmd[@]}" >/dev/null 2>&1
 }
 
+# Prints the resolvers of a DNS provider: two IPv4 addresses, then two IPv6
+# addresses.
+dnsProviderServers() {
+	case "$1" in
+	cloudflare) echo "1.1.1.1 1.0.0.1 2606:4700:4700::1111 2606:4700:4700::1001" ;;
+	quad9) echo "9.9.9.9 149.112.112.112 2620:fe::fe 2620:fe::9" ;;
+	quad9-unfiltered) echo "9.9.9.10 149.112.112.10 2620:fe::10 2620:fe::fe:10" ;;
+	google) echo "8.8.8.8 8.8.4.4 2001:4860:4860::8888 2001:4860:4860::8844" ;;
+	opendns) echo "208.67.222.222 208.67.220.220 2620:119:35::35 2620:119:53::53" ;;
+	adguard) echo "94.140.14.14 94.140.15.15 2a10:50c0::ad1:ff 2a10:50c0::ad2:ff" ;;
+	*) return 1 ;;
+	esac
+}
+
+# Sets CLIENT_DNS_1 and CLIENT_DNS_2 from DNS_PROVIDER. Clients get the
+# provider's IPv4 resolvers, or its IPv6 resolvers when they only have IPv6.
+# --dns-primary and --dns-secondary without --dns mean a custom provider.
+applyDnsProvider() {
+	if [[ -z ${DNS_PROVIDER:-} ]]; then
+		if [[ -n ${CLIENT_DNS_1:-}${CLIENT_DNS_2:-} ]]; then
+			DNS_PROVIDER=custom
+		else
+			DNS_PROVIDER=$DEFAULT_DNS_PROVIDER
+		fi
+	fi
+
+	if [[ $DNS_PROVIDER == "custom" ]]; then
+		[[ -n ${CLIENT_DNS_1:-} ]] || log_fatal "--dns custom requires --dns-primary."
+		CLIENT_DNS_2=${CLIENT_DNS_2:-}
+		return 0
+	fi
+	if [[ -n ${CLIENT_DNS_1:-}${CLIENT_DNS_2:-} ]]; then
+		log_fatal "--dns-primary and --dns-secondary can't be used with --dns $DNS_PROVIDER."
+	fi
+
+	local servers ipv4_1 ipv4_2 ipv6_1 ipv6_2
+	servers=$(dnsProviderServers "$DNS_PROVIDER") || log_fatal "Unknown DNS provider: $DNS_PROVIDER. Valid providers: ${DNS_PROVIDERS[*]}"
+	read -r ipv4_1 ipv4_2 ipv6_1 ipv6_2 <<<"$servers"
+	if [[ $CLIENT_IPV4 == "y" ]]; then
+		CLIENT_DNS_1=$ipv4_1
+		CLIENT_DNS_2=$ipv4_2
+	else
+		CLIENT_DNS_1=$ipv6_1
+		CLIENT_DNS_2=$ipv6_2
+	fi
+}
+
 set_installation_defaults() {
 	detect_server_network
 
@@ -730,8 +793,7 @@ set_installation_defaults() {
 	SERVER_WG_IPV6="${SERVER_WG_IPV6:-$DEFAULT_SERVER_WG_IPV6}"
 	CLIENT_IPV4="${CLIENT_IPV4:-y}"
 	CLIENT_IPV6="${CLIENT_IPV6:-y}"
-	CLIENT_DNS_1="${CLIENT_DNS_1:-$DEFAULT_CLIENT_DNS_1}"
-	CLIENT_DNS_2="${CLIENT_DNS_2:-$DEFAULT_CLIENT_DNS_2}"
+	applyDnsProvider
 	CLIENT_NAME="${CLIENT_NAME:-client}"
 	NEW_CLIENT="${NEW_CLIENT:-y}"
 
@@ -884,18 +946,43 @@ installQuestions() {
 		fi
 	done
 
-	while true; do
-		read_input -rp "First DNS resolver to use for the clients: " -e -i "${CLIENT_DNS_1:-$DEFAULT_CLIENT_DNS_1}" CLIENT_DNS_1
-		if is_valid_dns "$CLIENT_DNS_1" && [[ -n $CLIENT_DNS_1 ]]; then
-			break
-		fi
+	# --dns and --dns-primary preselect an answer, like the other options
+	local i dns_choice default_dns_choice=1 default_dns_provider
+	if [[ -n ${DNS_PROVIDER:-} ]]; then
+		default_dns_provider=$DNS_PROVIDER
+	elif [[ -n ${CLIENT_DNS_1:-}${CLIENT_DNS_2:-} ]]; then
+		default_dns_provider=custom
+	else
+		default_dns_provider=$DEFAULT_DNS_PROVIDER
+	fi
+	log_menu ""
+	log_prompt "Which DNS resolvers should the clients use?"
+	for i in "${!DNS_PROVIDERS[@]}"; do
+		log_menu "   $((i + 1))) ${DNS_PROVIDER_LABELS[$i]}"
+		[[ ${DNS_PROVIDERS[$i]} == "$default_dns_provider" ]] && default_dns_choice=$((i + 1))
 	done
-	while true; do
-		read_input -rp "Second DNS resolver to use for the clients (optional): " -e -i "${CLIENT_DNS_2:-$DEFAULT_CLIENT_DNS_2}" CLIENT_DNS_2
-		if is_valid_dns "$CLIENT_DNS_2"; then
-			break
-		fi
+	until [[ $dns_choice =~ ^[0-9]+$ ]] && ((dns_choice >= 1 && dns_choice <= ${#DNS_PROVIDERS[@]})); do
+		read_input -rp "DNS [1-${#DNS_PROVIDERS[@]}]: " -e -i "$default_dns_choice" dns_choice
 	done
+	DNS_PROVIDER=${DNS_PROVIDERS[$((dns_choice - 1))]}
+	if [[ $DNS_PROVIDER == "custom" ]]; then
+		while true; do
+			read_input -rp "Primary DNS resolver: " -e -i "${CLIENT_DNS_1:-}" CLIENT_DNS_1
+			if is_valid_dns "$CLIENT_DNS_1" && [[ -n $CLIENT_DNS_1 ]]; then
+				break
+			fi
+		done
+		while true; do
+			read_input -rp "Secondary DNS resolver (optional): " -e -i "${CLIENT_DNS_2:-}" CLIENT_DNS_2
+			if is_valid_dns "$CLIENT_DNS_2"; then
+				break
+			fi
+		done
+	else
+		CLIENT_DNS_1=""
+		CLIENT_DNS_2=""
+	fi
+	applyDnsProvider
 
 	local default_allowed_ips
 	if [[ $CLIENT_IPV4 == "y" && $CLIENT_IPV6 == "y" ]]; then
@@ -2108,6 +2195,14 @@ cmd_install() {
 		--port-random)
 			SERVER_PORT=random
 			shift
+			;;
+		--dns)
+			[[ -z ${2:-} ]] && log_fatal "--dns requires an argument"
+			if [[ $2 != "custom" ]] && ! dnsProviderServers "$2" >/dev/null; then
+				log_fatal "Unknown DNS provider: $2. Valid providers: ${DNS_PROVIDERS[*]}"
+			fi
+			DNS_PROVIDER="$2"
+			shift 2
 			;;
 		--dns-primary)
 			[[ -z ${2:-} ]] && log_fatal "--dns-primary requires an argument"

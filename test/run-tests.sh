@@ -358,8 +358,9 @@ assert_file_contains "interactive install prompts for client IP mode" "$install_
 assert_file_contains "interactive install prompts for prefilled server IPv4" "$install_prompt_log" "Server WireGuard IPv4: "
 assert_file_contains "interactive install prompts for prefilled server IPv6" "$install_prompt_log" "Server WireGuard IPv6: "
 assert_file_contains "interactive install prompts for prefilled server port" "$install_prompt_log" "Server WireGuard port [1-65535]: "
-assert_file_contains "interactive install prompts for first DNS" "$install_prompt_log" "First DNS resolver to use for the clients: "
-assert_file_contains "interactive install prompts for second DNS" "$install_prompt_log" "Second DNS resolver to use for the clients (optional): "
+assert_file_contains "interactive install prompts for DNS provider" "$install_prompt_log" "DNS [1-7]: "
+assert_file_contains "interactive install prompts for prefilled primary DNS" "$install_prompt_log" "Primary DNS resolver: "
+assert_file_contains "interactive install prompts for prefilled secondary DNS" "$install_prompt_log" "Secondary DNS resolver (optional): "
 assert_file_contains "interactive install explains all-traffic AllowedIPs" "${TEST_TMP}/stdout" "0.0.0.0/0,::/0 routes all IPv4 and IPv6 client traffic through the VPN."
 assert_file_contains "interactive install prompts for prefilled AllowedIPs" "$install_prompt_log" "Allowed IPs list for generated clients: "
 assert_file_contains "interactive install prompts for MTU mode" "$install_prompt_log" "MTU choice [1-2]: "
@@ -542,5 +543,34 @@ status_table=$(OUTPUT_FORMAT=table listConnectedClients)
 assert_eq "server status table names known peers" "1" "$(grep -c '^ *alice  *203.0.113.5:40000 ' <<<"$status_table")"
 assert_eq "server status table shortens unknown peer keys" "1" "$(grep -c '^ *manual-peer-... ' <<<"$status_table")"
 rm -f "${TEST_TMP}/bin/wg" "${WG_DIR}/wg0.conf"
+
+# Prints the DNS line clients get for the given settings.
+client_dns_for() {
+	(
+		unset DNS_PROVIDER CLIENT_DNS_1 CLIENT_DNS_2
+		CLIENT_IPV4=y
+		CLIENT_IPV6=y
+		for setting in "$@"; do
+			eval "$setting"
+		done
+		applyDnsProvider
+		buildDnsList
+	) 2>/dev/null
+}
+
+assert_eq "default DNS is Cloudflare over IPv4" "1.1.1.1,1.0.0.1" "$(client_dns_for)"
+assert_eq "IPv6-only clients get IPv6 resolvers" "2606:4700:4700::1111,2606:4700:4700::1001" "$(client_dns_for CLIENT_IPV4=n)"
+assert_eq "DNS provider preset" "9.9.9.9,149.112.112.112" "$(client_dns_for DNS_PROVIDER=quad9)"
+assert_eq "custom DNS without --dns" "10.0.0.53" "$(client_dns_for CLIENT_DNS_1=10.0.0.53)"
+assert_eq "custom DNS with --dns custom" "10.0.0.53,10.0.0.54" "$(client_dns_for DNS_PROVIDER=custom CLIENT_DNS_1=10.0.0.53 CLIENT_DNS_2=10.0.0.54)"
+assert_fails "preset with custom resolvers fails" client_dns_for DNS_PROVIDER=quad9 CLIENT_DNS_1=10.0.0.53
+assert_fails "custom provider without resolver fails" client_dns_for DNS_PROVIDER=custom
+assert_fails "unknown DNS provider fails" client_dns_for DNS_PROVIDER=nope
+# cmd_install exits on an invalid option, so run it in a subshell
+install_options() (
+	cmd_install "$@"
+)
+assert_fails "unknown DNS provider option fails" install_options --dns nope
+assert_file_contains "unknown DNS provider error lists providers" "${TEST_TMP}/stderr" "Valid providers: cloudflare quad9"
 
 echo "All tests passed."
