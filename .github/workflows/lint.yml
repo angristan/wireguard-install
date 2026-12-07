@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: mfinelli/setup-shfmt@v3
-      - run: shfmt -d wireguard-install.sh test/run-tests.sh test/e2e/*.sh
+      - run: shfmt -d wireguard-install.sh test/*.sh test/e2e/*.sh
 
   tests:
     runs-on: ubuntu-latest

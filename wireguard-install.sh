@@ -1124,6 +1124,47 @@ installCurlCommand() {
 	fi
 }
 
+# Ubuntu 26.04 and Debian testing ship an AppArmor profile for wg-quick that only
+# lets PostUp and PostDown run a few commands, such as ip and iptables. Allow
+# the firewall rule scripts this installer writes.
+readonly APPARMOR_WG_QUICK_LOCAL=/etc/apparmor.d/local/wg-quick
+readonly APPARMOR_WG_QUICK_RULE="${WG_DIR}/*-rules.sh Ux,"
+
+reloadWgQuickAppArmorProfile() {
+	if isContainer || ! command -v apparmor_parser &>/dev/null || [[ ! -d /sys/kernel/security/apparmor ]]; then
+		return 0
+	fi
+	run_cmd "Reloading the wg-quick AppArmor profile" apparmor_parser -r /etc/apparmor.d/wg-quick
+}
+
+configureWgQuickAppArmor() {
+	if [[ ! -f /etc/apparmor.d/wg-quick ]]; then
+		return 0
+	fi
+	log_info "Allowing wg-quick to run the firewall rule scripts in AppArmor..."
+	run_cmd_fatal "Creating AppArmor local directory" mkdir -p /etc/apparmor.d/local
+	if ! grep -Fqx "$APPARMOR_WG_QUICK_RULE" "$APPARMOR_WG_QUICK_LOCAL" 2>/dev/null; then
+		echo "$APPARMOR_WG_QUICK_RULE" >>"$APPARMOR_WG_QUICK_LOCAL"
+	fi
+	reloadWgQuickAppArmorProfile
+}
+
+removeWgQuickAppArmor() {
+	if [[ ! -f $APPARMOR_WG_QUICK_LOCAL ]] || ! grep -Fqx "$APPARMOR_WG_QUICK_RULE" "$APPARMOR_WG_QUICK_LOCAL"; then
+		return 0
+	fi
+	local remaining
+	remaining=$(grep -Fvx "$APPARMOR_WG_QUICK_RULE" "$APPARMOR_WG_QUICK_LOCAL" || true)
+	if [[ -n $remaining ]]; then
+		echo "$remaining" >"$APPARMOR_WG_QUICK_LOCAL"
+	else
+		run_cmd "Removing AppArmor override" rm -f "$APPARMOR_WG_QUICK_LOCAL"
+	fi
+	if [[ -f /etc/apparmor.d/wg-quick ]]; then
+		reloadWgQuickAppArmorProfile
+	fi
+}
+
 # With IPv6 forwarding on, Linux ignores Router Advertisements unless accept_ra
 # is 2. A server whose kernel learned its IPv6 default route from a Router
 # Advertisement (SLAAC) would lose its IPv6 address and route when they expire.
@@ -1242,6 +1283,7 @@ installWireGuard() {
 		echo "PostDown = ${WG_DIR}/rm-${SERVER_WG_NIC}-rules.sh"
 	} >"${WG_DIR}/${SERVER_WG_NIC}.conf"
 	chmod 600 "${WG_DIR}/${SERVER_WG_NIC}.conf"
+	configureWgQuickAppArmor
 
 	log_info "Enabling IP forwarding..."
 	run_cmd_fatal "Creating sysctl.d directory" mkdir -p /etc/sysctl.d
@@ -1833,6 +1875,7 @@ uninstallWg() {
 	fi
 
 	run_cmd "Removing WireGuard configuration" rm -rf "$WG_DIR"
+	removeWgQuickAppArmor
 	run_cmd "Removing sysctl configuration" rm -f /etc/sysctl.d/99-wireguard.conf /etc/sysctl.d/wg.conf
 
 	if [[ $OS != "alpine" ]]; then

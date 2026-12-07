@@ -100,6 +100,17 @@ jobs:
           sudo ip link add wg-e2e-probe type wireguard
           sudo ip link delete wg-e2e-probe
 
+      # Ubuntu's wg and wg-quick AppArmor profiles attach by path, so on the
+      # runner they would also confine wg-quick inside the test containers,
+      # which run other distros. apparmor-wg-quick covers them separately.
+      - name: Unload the runner's WireGuard AppArmor profiles
+        run: |
+          for profile in wg-quick wg; do
+            if [ -f "/etc/apparmor.d/$profile" ]; then
+              sudo apparmor_parser -R "/etc/apparmor.d/$profile"
+            fi
+          done
+
       - name: Run Docker E2E
         env:
           SERVER_BASE_IMAGE: ${{ matrix.os.image }}
@@ -107,3 +118,15 @@ jobs:
           CLIENT_IPV6: ${{ matrix.os.client_ipv6 && 'y' || 'n' }}
           FULL_TUNNEL_TEST: ${{ matrix.os.full_tunnel && 'y' || 'n' }}
         run: bash test/e2e/run-docker-e2e.sh
+
+  apparmor-wg-quick:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    name: wg-quick AppArmor profile
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run AppArmor test
+        run: sudo bash test/apparmor-wg-quick.sh
