@@ -8,7 +8,7 @@
 WireGuard is a point-to-point VPN that can be used in different ways. Here, we mean a VPN as in: the client will forward all its traffic through an encrypted tunnel to the server.
 The server will apply NAT to the client's traffic so it will appear as if the client is browsing the web with the server's IP.
 
-The script supports both IPv4 and IPv6. Please check the [issues](https://github.com/angristan/wireguard-install/issues) for ongoing development, bugs and planned features! You might also want to check the [discussions](https://github.com/angristan/wireguard-install/discussions) for help.
+The script supports both IPv4 and IPv6. Please check the [issues](https://github.com/angristan/wireguard-install/issues) for ongoing development, bugs and planned features! If you have a question, check the [FAQ](FAQ.md) first, then the [discussions](https://github.com/angristan/wireguard-install/discussions).
 
 WireGuard does not fit your environment? Check out [openvpn-install](https://github.com/angristan/openvpn-install).
 
@@ -62,6 +62,10 @@ Run the script again to add or remove clients. You can also use the subcommand i
 ```
 
 The script doesn't install `resolvconf`, because the server configuration has no `DNS =` line. If you add one to `/etc/wireguard/wg0.conf`, or use a client configuration on the server, install `resolvconf` (or `systemd-resolved`) first. Otherwise `wg-quick` fails with `resolvconf: command not found`.
+
+## FAQ
+
+The [FAQ](FAQ.md) covers client setup, using one config per device, keeping access to the local network, MTU problems, blocked networks, moving to a new server, and Alpine Linux.
 
 ## Providers
 
