@@ -1124,6 +1124,22 @@ installCurlCommand() {
 	fi
 }
 
+# With IPv6 forwarding on, Linux ignores Router Advertisements unless accept_ra
+# is 2. A server whose kernel learned its IPv6 default route from a Router
+# Advertisement (SLAAC) would lose its IPv6 address and route when they expire.
+# Prints the sysctl settings that keep Router Advertisements on those interfaces.
+ipv6RouterAdvertisementSysctl() {
+	local nic conf
+	for nic in $(ip -6 route show default proto ra 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}' | sort -u); do
+		conf="/proc/sys/net/ipv6/conf/$nic"
+		# accept_ra is 0 when NetworkManager or systemd-networkd handles them
+		if [[ $(cat "$conf/accept_ra" 2>/dev/null) == 1 && $(cat "$conf/forwarding" 2>/dev/null) == 0 ]]; then
+			# sysctl uses / instead of . in interface names such as eth0.100
+			echo "net.ipv6.conf.${nic//./\/}.accept_ra = 2"
+		fi
+	done
+}
+
 installWireGuardPackages() {
 	log_header "Installing WireGuard"
 
@@ -1229,12 +1245,22 @@ installWireGuard() {
 
 	log_info "Enabling IP forwarding..."
 	run_cmd_fatal "Creating sysctl.d directory" mkdir -p /etc/sysctl.d
+	local ra_sysctl=""
+	if [[ $CLIENT_IPV6 == "y" ]]; then
+		ra_sysctl=$(ipv6RouterAdvertisementSysctl)
+		if [[ -n $ra_sysctl ]]; then
+			log_info "Keeping IPv6 Router Advertisements enabled: ${ra_sysctl//$'\n'/, }"
+		fi
+	fi
 	{
 		if [[ $CLIENT_IPV4 == "y" ]]; then
 			echo "net.ipv4.ip_forward = 1"
 		fi
 		if [[ $CLIENT_IPV6 == "y" ]]; then
 			echo "net.ipv6.conf.all.forwarding = 1"
+			if [[ -n $ra_sysctl ]]; then
+				echo "$ra_sysctl"
+			fi
 		fi
 	} >/etc/sysctl.d/99-wireguard.conf
 

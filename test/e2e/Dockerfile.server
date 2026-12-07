@@ -7,6 +7,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 COPY wireguard-install.sh /opt/wireguard-install.sh
 COPY test/e2e/server-entrypoint.sh /opt/e2e/server-entrypoint.sh
+COPY test/e2e/ipv6-router-advertisement.sh /opt/e2e/ipv6-router-advertisement.sh
 
 RUN if command -v apk >/dev/null; then \
 		apk add --no-cache bash; \
@@ -33,6 +34,6 @@ RUN if [ "$ENABLE_NFTABLES" = "y" ]; then \
 		fi; \
 	fi
 
-RUN chmod +x /opt/wireguard-install.sh /opt/e2e/server-entrypoint.sh
+RUN chmod +x /opt/wireguard-install.sh /opt/e2e/server-entrypoint.sh /opt/e2e/ipv6-router-advertisement.sh
 
 ENTRYPOINT ["/opt/e2e/server-entrypoint.sh"]

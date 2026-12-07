@@ -63,6 +63,9 @@ fi
 
 /opt/wireguard-install.sh "${install_args[@]}"
 
+echo "Checking IPv6 Router Advertisement handling..."
+/opt/e2e/ipv6-router-advertisement.sh /opt/wireguard-install.sh
+
 echo "Validating generated server files..."
 test -f "/etc/wireguard/${WG_INTERFACE}.conf"
 test -f /etc/wireguard/params

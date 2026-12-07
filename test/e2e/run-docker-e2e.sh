@@ -100,7 +100,7 @@ for i in {1..180}; do
 		break
 	fi
 
-	if ! docker ps --format '{{.Names}}' | grep -qx "$SERVER_CONTAINER"; then
+	if ! grep -qx "$SERVER_CONTAINER" < <(docker ps --format '{{.Names}}'); then
 		echo "Server container exited unexpectedly." >&2
 		docker logs "$SERVER_CONTAINER" >&2 || true
 		exit 1
