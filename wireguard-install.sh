@@ -126,21 +126,23 @@ run_cmd() {
 	fi
 	_log_to_file "[CMD] $*"
 
+	# Commands get no input, so a package manager can't wait for an answer
+	# nobody sees, or read the answers meant for the script's prompts.
 	local ret
 	if [[ $VERBOSE -eq 1 ]]; then
 		if [[ -n $LOG_FILE ]]; then
-			"$@" 2>&1 | tee -a "$LOG_FILE"
+			"$@" </dev/null 2>&1 | tee -a "$LOG_FILE"
 			ret=${PIPESTATUS[0]}
 		else
-			"$@"
+			"$@" </dev/null
 			ret=$?
 		fi
 	else
 		if [[ -n $LOG_FILE ]]; then
-			"$@" >>"$LOG_FILE" 2>&1
+			"$@" </dev/null >>"$LOG_FILE" 2>&1
 			ret=$?
 		else
-			"$@" >/dev/null 2>&1
+			"$@" </dev/null >/dev/null 2>&1
 			ret=$?
 		fi
 	fi
@@ -744,13 +746,20 @@ set_installation_defaults() {
 	fi
 }
 
+# Reads an answer to a prompt. When the input ends, for example because the
+# SSH session closed, read fails at once, and the prompt loops would retry
+# forever at 100% CPU. Stop the script instead.
+read_input() {
+	read -r "$@" || log_fatal "No more input to read. Run the script again in an interactive terminal, or use the install options."
+}
+
 prompt_yes_no() {
 	local prompt="$1"
 	local default="$2"
 	local -n result_ref="$3"
 
 	until [[ $result_ref =~ ^[yn]$ ]]; do
-		read -rp "$prompt [y/n]: " -e -i "$default" result_ref
+		read_input -rp "$prompt [y/n]: " -e -i "$default" result_ref
 	done
 }
 
@@ -777,21 +786,21 @@ installQuestions() {
 	fi
 
 	while true; do
-		read -rp "IPv4 or IPv6 public address or hostname: " -e -i "${SERVER_PUB_IP:-$default_endpoint}" SERVER_PUB_IP
+		read_input -rp "IPv4 or IPv6 public address or hostname: " -e -i "${SERVER_PUB_IP:-$default_endpoint}" SERVER_PUB_IP
 		if [[ -n $SERVER_PUB_IP ]]; then
 			break
 		fi
 	done
 
 	while true; do
-		read -rp "Public interface: " -e -i "${SERVER_PUB_NIC:-$DETECTED_NIC}" SERVER_PUB_NIC
+		read_input -rp "Public interface: " -e -i "${SERVER_PUB_NIC:-$DETECTED_NIC}" SERVER_PUB_NIC
 		if is_valid_public_interface_name "$SERVER_PUB_NIC"; then
 			break
 		fi
 	done
 
 	while true; do
-		read -rp "WireGuard interface name: " -e -i "${SERVER_WG_NIC:-$DEFAULT_SERVER_WG_NIC}" SERVER_WG_NIC
+		read_input -rp "WireGuard interface name: " -e -i "${SERVER_WG_NIC:-$DEFAULT_SERVER_WG_NIC}" SERVER_WG_NIC
 		if is_valid_interface_name "$SERVER_WG_NIC"; then
 			break
 		fi
@@ -808,7 +817,7 @@ installQuestions() {
 	fi
 	local client_ip_choice
 	until [[ $client_ip_choice =~ ^[1-3]$ ]]; do
-		read -rp "Client IP versions [1-3]: " -e -i "$client_ip_default" client_ip_choice
+		read_input -rp "Client IP versions [1-3]: " -e -i "$client_ip_default" client_ip_choice
 	done
 	case "$client_ip_choice" in
 	1)
@@ -827,7 +836,7 @@ installQuestions() {
 
 	if [[ $CLIENT_IPV4 == "y" ]]; then
 		while true; do
-			read -rp "Server WireGuard IPv4: " -e -i "${SERVER_WG_IPV4:-$DEFAULT_SERVER_WG_IPV4}" SERVER_WG_IPV4
+			read_input -rp "Server WireGuard IPv4: " -e -i "${SERVER_WG_IPV4:-$DEFAULT_SERVER_WG_IPV4}" SERVER_WG_IPV4
 			if is_valid_ipv4 "$SERVER_WG_IPV4"; then
 				break
 			fi
@@ -838,7 +847,7 @@ installQuestions() {
 
 	if [[ $CLIENT_IPV6 == "y" ]]; then
 		while true; do
-			read -rp "Server WireGuard IPv6: " -e -i "${SERVER_WG_IPV6:-$DEFAULT_SERVER_WG_IPV6}" SERVER_WG_IPV6
+			read_input -rp "Server WireGuard IPv6: " -e -i "${SERVER_WG_IPV6:-$DEFAULT_SERVER_WG_IPV6}" SERVER_WG_IPV6
 			if is_valid_ipv6 "$SERVER_WG_IPV6"; then
 				break
 			fi
@@ -852,20 +861,20 @@ installQuestions() {
 	local port_default="${SERVER_PORT:-$random_port}"
 	[[ $port_default == "random" ]] && port_default="$random_port"
 	while true; do
-		read -rp "Server WireGuard port [1-65535]: " -e -i "$port_default" SERVER_PORT
+		read_input -rp "Server WireGuard port [1-65535]: " -e -i "$port_default" SERVER_PORT
 		if is_valid_port "$SERVER_PORT"; then
 			break
 		fi
 	done
 
 	while true; do
-		read -rp "First DNS resolver to use for the clients: " -e -i "${CLIENT_DNS_1:-$DEFAULT_CLIENT_DNS_1}" CLIENT_DNS_1
+		read_input -rp "First DNS resolver to use for the clients: " -e -i "${CLIENT_DNS_1:-$DEFAULT_CLIENT_DNS_1}" CLIENT_DNS_1
 		if is_valid_dns "$CLIENT_DNS_1" && [[ -n $CLIENT_DNS_1 ]]; then
 			break
 		fi
 	done
 	while true; do
-		read -rp "Second DNS resolver to use for the clients (optional): " -e -i "${CLIENT_DNS_2:-$DEFAULT_CLIENT_DNS_2}" CLIENT_DNS_2
+		read_input -rp "Second DNS resolver to use for the clients (optional): " -e -i "${CLIENT_DNS_2:-$DEFAULT_CLIENT_DNS_2}" CLIENT_DNS_2
 		if is_valid_dns "$CLIENT_DNS_2"; then
 			break
 		fi
@@ -883,7 +892,7 @@ installQuestions() {
 		log_menu ""
 		log_prompt "WireGuard uses AllowedIPs to determine what is routed over the VPN."
 		log_prompt "${DEFAULT_ALLOWED_IPS_IPV4},${DEFAULT_ALLOWED_IPS_IPV6} routes all IPv4 and IPv6 client traffic through the VPN."
-		read -rp "Allowed IPs list for generated clients: " -e -i "${ALLOWED_IPS:-$default_allowed_ips}" ALLOWED_IPS
+		read_input -rp "Allowed IPs list for generated clients: " -e -i "${ALLOWED_IPS:-$default_allowed_ips}" ALLOWED_IPS
 		if [[ -n $ALLOWED_IPS ]]; then
 			break
 		fi
@@ -895,11 +904,11 @@ installQuestions() {
 	log_menu "   2) Custom"
 	local mtu_choice
 	until [[ $mtu_choice =~ ^[1-2]$ ]]; do
-		read -rp "MTU choice [1-2]: " -e -i 1 mtu_choice
+		read_input -rp "MTU choice [1-2]: " -e -i 1 mtu_choice
 	done
 	if [[ $mtu_choice == "2" ]]; then
 		while true; do
-			read -rp "MTU [576-65535]: " -e -i "${MTU:-1420}" MTU
+			read_input -rp "MTU [576-65535]: " -e -i "${MTU:-1420}" MTU
 			if is_valid_mtu "$MTU"; then
 				break
 			fi
@@ -910,7 +919,7 @@ installQuestions() {
 	log_prompt "Okay, that was all I needed. We are ready to set up your WireGuard server now."
 	log_prompt "You will be able to generate a client at the end of the installation."
 	if [[ ${APPROVE_INSTALL:-n} =~ n ]]; then
-		read -n1 -r -p "Press any key to continue..."
+		read_input -n1 -r -p "Press any key to continue..."
 	fi
 }
 
@@ -1514,7 +1523,7 @@ newClient() {
 	if ! is_valid_client_name "${CLIENT_NAME:-}"; then
 		log_prompt "The client name must consist of alphanumeric characters, underscores, or dashes and cannot exceed $MAX_CLIENT_NAME_LENGTH characters."
 		until is_valid_client_name "${CLIENT_NAME:-}"; do
-			read -rp "Client name: " -e CLIENT_NAME
+			read_input -rp "Client name: " -e CLIENT_NAME
 		done
 	else
 		validate_client_name "$CLIENT_NAME"
@@ -1527,7 +1536,7 @@ newClient() {
 		log_warn "A client with the specified name already exists. Please choose another name."
 		CLIENT_NAME=""
 		until is_valid_client_name "$CLIENT_NAME"; do
-			read -rp "Client name: " -e CLIENT_NAME
+			read_input -rp "Client name: " -e CLIENT_NAME
 		done
 	done
 
@@ -1546,7 +1555,7 @@ newClient() {
 				log_fatal "Client IPv4 $CLIENT_WG_IPV4 already exists."
 			fi
 			log_warn "A client with the specified IPv4 already exists. Please choose another IPv4."
-			read -rp "Client WireGuard IPv4: " -e -i "${SERVER_WG_IPV4%.*}.${client_index}" CLIENT_WG_IPV4
+			read_input -rp "Client WireGuard IPv4: " -e -i "${SERVER_WG_IPV4%.*}.${client_index}" CLIENT_WG_IPV4
 		done
 	fi
 
@@ -1562,7 +1571,7 @@ newClient() {
 				log_fatal "Client IPv6 $CLIENT_WG_IPV6 already exists."
 			fi
 			log_warn "A client with the specified IPv6 already exists. Please choose another IPv6."
-			read -rp "Client WireGuard IPv6: " -e -i "$(get_ipv6_network "$SERVER_WG_IPV6")${client_index}" CLIENT_WG_IPV6
+			read_input -rp "Client WireGuard IPv6: " -e -i "$(get_ipv6_network "$SERVER_WG_IPV6")${client_index}" CLIENT_WG_IPV6
 		done
 	fi
 
@@ -1700,9 +1709,9 @@ selectClient() {
 
 	until [[ $selected =~ ^[0-9]+$ ]] && ((selected >= 1 && selected <= ${#clients[@]})); do
 		if [[ ${#clients[@]} -eq 1 ]]; then
-			read -rp "Select one client [1]: " selected
+			read_input -rp "Select one client [1]: " selected
 		else
-			read -rp "Select one client [1-${#clients[@]}]: " selected
+			read_input -rp "Select one client [1-${#clients[@]}]: " selected
 		fi
 	done
 	CLIENT_NAME="${clients[$((selected - 1))]}"
@@ -1748,7 +1757,7 @@ revokeClient() {
 	if [[ ${REVOKE_CONFIRM:-n} != "y" ]]; then
 		local confirm
 		until [[ $confirm =~ ^[yn]$ ]]; do
-			read -rp "Do you really want to revoke $CLIENT_NAME? [y/n]: " -e -i n confirm
+			read_input -rp "Do you really want to revoke $CLIENT_NAME? [y/n]: " -e -i n confirm
 		done
 		if [[ $confirm != "y" ]]; then
 			log_info "Revocation aborted."
@@ -1859,7 +1868,7 @@ uninstallWg() {
 	if [[ -z ${REMOVE:-} ]]; then
 		log_warn "This will uninstall WireGuard and remove all configuration files, including client files in home directories."
 		log_warn "Back up $WG_DIR first if you want to keep your configuration."
-		read -rp "Do you really want to remove WireGuard? [y/n]: " -e -i n REMOVE
+		read_input -rp "Do you really want to remove WireGuard? [y/n]: " -e -i n REMOVE
 	fi
 
 	if [[ $REMOVE != "y" ]]; then
@@ -1938,7 +1947,7 @@ manageMenu() {
 	log_menu "   5) Show peer status"
 	log_menu "   6) Exit"
 	until [[ ${MENU_OPTION:-$menu_option} =~ ^[1-6]$ ]]; do
-		read -rp "Select an option [1-6]: " menu_option
+		read_input -rp "Select an option [1-6]: " menu_option
 	done
 	menu_option="${MENU_OPTION:-$menu_option}"
 
