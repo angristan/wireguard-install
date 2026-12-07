@@ -27,6 +27,8 @@ DNS_PROVIDER_LABELS=(
 )
 readonly DEFAULT_ALLOWED_IPS_IPV4="0.0.0.0/0"
 readonly DEFAULT_ALLOWED_IPS_IPV6="::/0"
+readonly FIREWALLD_ZONE="wireguard-install"
+readonly FIREWALLD_POLICY="wireguard-egress"
 readonly MAX_INTERFACE_NAME_LENGTH=15
 readonly MAX_CLIENT_NAME_LENGTH=64
 
@@ -1046,7 +1048,8 @@ writeParams() {
 			CLIENT_DNS_2 \
 			ALLOWED_IPS \
 			MTU \
-			FIREWALL_BACKEND; do
+			FIREWALL_BACKEND \
+			FIREWALLD_PORT_ZONE; do
 			printf '%s=%q\n' "$param" "${!param:-}"
 		done
 	} >"$PARAMS_FILE"
@@ -1120,30 +1123,12 @@ createFirewallScripts() {
 
 	case "$FIREWALL_BACKEND" in
 	firewalld)
-		cat >"$add_rules" <<-EOF
-			#!/bin/sh
-			set -e
-			firewall-cmd --zone=public --add-interface=${SERVER_WG_NIC}
-			firewall-cmd --add-port=${SERVER_PORT}/udp
-		EOF
-		if [[ $CLIENT_IPV4 == "y" ]]; then
-			echo "firewall-cmd --add-rich-rule='rule family=ipv4 source address=${ipv4_network}/24 masquerade'" >>"$add_rules"
-		fi
-		if [[ $CLIENT_IPV6 == "y" ]]; then
-			echo "firewall-cmd --add-rich-rule='rule family=ipv6 source address=${ipv6_network}/64 masquerade'" >>"$add_rules"
-		fi
-
-		cat >"$rm_rules" <<-EOF
-			#!/bin/sh
-			firewall-cmd --zone=public --remove-interface=${SERVER_WG_NIC} 2>/dev/null || true
-			firewall-cmd --remove-port=${SERVER_PORT}/udp 2>/dev/null || true
-		EOF
-		if [[ $CLIENT_IPV4 == "y" ]]; then
-			echo "firewall-cmd --remove-rich-rule='rule family=ipv4 source address=${ipv4_network}/24 masquerade' 2>/dev/null || true" >>"$rm_rules"
-		fi
-		if [[ $CLIENT_IPV6 == "y" ]]; then
-			echo "firewall-cmd --remove-rich-rule='rule family=ipv6 source address=${ipv6_network}/64 masquerade' 2>/dev/null || true" >>"$rm_rules"
-		fi
+		# firewalld keeps the rules in its permanent configuration, so they
+		# survive "firewall-cmd --reload". configureFirewalld adds them.
+		local script
+		for script in "$add_rules" "$rm_rules"; do
+			printf '%s\n' '#!/bin/sh' "# firewalld keeps the WireGuard rules in its permanent configuration (zone ${FIREWALLD_ZONE})." >"$script"
+		done
 		;;
 	nftables)
 		cat >"$add_rules" <<-EOF
@@ -1217,6 +1202,58 @@ createFirewallScripts() {
 	esac
 
 	chmod +x "$add_rules" "$rm_rules"
+}
+
+# Adds the WireGuard rules to the permanent firewalld configuration. A
+# dedicated zone holds the WireGuard interface, and a policy applies to the
+# traffic that clients send through the server.
+configureFirewalld() {
+	local ipv4_network ipv6_network
+	ipv4_network=$(get_ipv4_network "$SERVER_WG_IPV4")
+	ipv6_network=$(get_ipv6_network "$SERVER_WG_IPV6")
+
+	# Open the port in the zone of the public interface. Interfaces without a
+	# zone of their own use the default zone.
+	FIREWALLD_PORT_ZONE=$(firewall-cmd --get-zone-of-interface="$SERVER_PUB_NIC" 2>/dev/null || true)
+	if [[ -z $FIREWALLD_PORT_ZONE || $FIREWALLD_PORT_ZONE == "no zone" ]]; then
+		FIREWALLD_PORT_ZONE=$(firewall-cmd --get-default-zone)
+	fi
+
+	# Remove what a previous install left behind.
+	removeFirewalldConfig
+	run_cmd_fatal "Opening port ${SERVER_PORT}/udp in firewalld zone ${FIREWALLD_PORT_ZONE}" firewall-cmd --permanent --zone="$FIREWALLD_PORT_ZONE" --add-port="${SERVER_PORT}/udp"
+	run_cmd_fatal "Creating firewalld zone ${FIREWALLD_ZONE}" firewall-cmd --permanent --new-zone="$FIREWALLD_ZONE"
+	run_cmd_fatal "Adding ${SERVER_WG_NIC} to firewalld zone ${FIREWALLD_ZONE}" firewall-cmd --permanent --zone="$FIREWALLD_ZONE" --add-interface="$SERVER_WG_NIC"
+	run_cmd_fatal "Creating firewalld policy ${FIREWALLD_POLICY}" firewall-cmd --permanent --new-policy="$FIREWALLD_POLICY"
+	run_cmd_fatal "Setting firewalld policy ingress zone" firewall-cmd --permanent --policy="$FIREWALLD_POLICY" --add-ingress-zone="$FIREWALLD_ZONE"
+	run_cmd_fatal "Setting firewalld policy egress zones" firewall-cmd --permanent --policy="$FIREWALLD_POLICY" --add-egress-zone=ANY
+	run_cmd_fatal "Allowing traffic forwarded from clients" firewall-cmd --permanent --policy="$FIREWALLD_POLICY" --set-target=ACCEPT
+	# Clients can reach the server itself. Traffic between clients isn't
+	# masqueraded, so clients see each other's VPN addresses.
+	if [[ $CLIENT_IPV4 == "y" ]]; then
+		run_cmd_fatal "Allowing IPv4 clients to reach the server" firewall-cmd --permanent --zone="$FIREWALLD_ZONE" --add-rich-rule="rule family=ipv4 source address=${ipv4_network}/24 accept"
+		run_cmd_fatal "Adding IPv4 NAT" firewall-cmd --permanent --policy="$FIREWALLD_POLICY" --add-rich-rule="rule family=ipv4 source address=${ipv4_network}/24 destination not address=${ipv4_network}/24 masquerade"
+	fi
+	if [[ $CLIENT_IPV6 == "y" ]]; then
+		run_cmd_fatal "Allowing IPv6 clients to reach the server" firewall-cmd --permanent --zone="$FIREWALLD_ZONE" --add-rich-rule="rule family=ipv6 source address=${ipv6_network}/64 accept"
+		run_cmd_fatal "Adding IPv6 NAT" firewall-cmd --permanent --policy="$FIREWALLD_POLICY" --add-rich-rule="rule family=ipv6 source address=${ipv6_network}/64 destination not address=${ipv6_network}/64 masquerade"
+	fi
+	run_cmd_fatal "Reloading firewalld" firewall-cmd --reload
+}
+
+# Removes the permanent firewalld configuration that configureFirewalld adds.
+# Installs from before it used runtime rules, which their PostDown script
+# removes.
+removeFirewalldConfig() {
+	if [[ -n ${FIREWALLD_PORT_ZONE:-} ]]; then
+		firewall-cmd --permanent --zone="$FIREWALLD_PORT_ZONE" --remove-port="${SERVER_PORT}/udp" &>/dev/null || true
+	fi
+	if firewall-cmd --permanent --get-policies 2>/dev/null | tr ' ' '\n' | grep -Fqx "$FIREWALLD_POLICY"; then
+		run_cmd "Removing firewalld policy ${FIREWALLD_POLICY}" firewall-cmd --permanent --delete-policy="$FIREWALLD_POLICY"
+	fi
+	if firewall-cmd --permanent --get-zones 2>/dev/null | tr ' ' '\n' | grep -Fqx "$FIREWALLD_ZONE"; then
+		run_cmd "Removing firewalld zone ${FIREWALLD_ZONE}" firewall-cmd --permanent --delete-zone="$FIREWALLD_ZONE"
+	fi
 }
 
 installCurlCommand() {
@@ -1416,6 +1453,9 @@ installWireGuard() {
 	SERVER_PUB_KEY=$(echo "$SERVER_PRIV_KEY" | wg pubkey)
 
 	createFirewallScripts
+	if [[ $FIREWALL_BACKEND == "firewalld" ]]; then
+		configureFirewalld
+	fi
 	writeParams
 
 	log_info "Generating server configuration..."
@@ -2052,6 +2092,10 @@ uninstallWg() {
 
 	if [[ -x ${WG_DIR}/rm-${SERVER_WG_NIC}-rules.sh ]]; then
 		run_cmd "Removing firewall rules" "${WG_DIR}/rm-${SERVER_WG_NIC}-rules.sh"
+	fi
+	if [[ ${FIREWALL_BACKEND:-} == "firewalld" ]] && command -v firewall-cmd &>/dev/null && firewall-cmd --state &>/dev/null; then
+		removeFirewalldConfig
+		run_cmd "Reloading firewalld" firewall-cmd --reload
 	fi
 
 	if [[ $OS == "ubuntu" || $OS == "debian" ]]; then

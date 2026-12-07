@@ -139,6 +139,11 @@ EOF
 
 	cat >"${bin_dir}/firewall-cmd" <<'EOF'
 #!/bin/sh
+[ -n "$FAKE_FIREWALL_CMD_LOG" ] && echo "$*" >>"$FAKE_FIREWALL_CMD_LOG"
+case "$1" in
+--get-zone-of-interface=*) echo "no zone" ;;
+--get-default-zone) echo "public" ;;
+esac
 exit 0
 EOF
 	chmod +x "${bin_dir}/firewall-cmd"
@@ -439,8 +444,26 @@ FAKE_ACTIVE_SERVICE="firewalld"
 export FAKE_ACTIVE_SERVICE
 createFirewallScripts
 assert_eq "firewalld backend selected" "firewalld" "$FIREWALL_BACKEND"
-assert_file_contains "firewalld add script opens port" "${WG_DIR}/add-wg0-rules.sh" "firewall-cmd --add-port=51820/udp"
-assert_file_contains "firewalld remove script removes interface" "${WG_DIR}/rm-wg0-rules.sh" "firewall-cmd --zone=public --remove-interface=wg0"
+# firewalld keeps the rules in its permanent configuration, so they survive
+# "firewall-cmd --reload" (#314). The PostUp script has nothing to add.
+if grep -q 'firewall-cmd' "${WG_DIR}/add-wg0-rules.sh"; then
+	fail "firewalld add script has no runtime rules"
+else
+	pass "firewalld add script has no runtime rules"
+fi
+FAKE_FIREWALL_CMD_LOG="${TEST_TMP}/firewall-cmd.log"
+export FAKE_FIREWALL_CMD_LOG
+(
+	run_cmd_fatal() { shift && "$@"; }
+	configureFirewalld
+	echo "FIREWALLD_PORT_ZONE=$FIREWALLD_PORT_ZONE" >"${TEST_TMP}/firewalld-zone"
+)
+assert_file_contains "firewalld port uses the default zone" "${TEST_TMP}/firewalld-zone" "FIREWALLD_PORT_ZONE=public"
+assert_file_contains "firewalld opens the port permanently" "$FAKE_FIREWALL_CMD_LOG" "--permanent --zone=public --add-port=51820/udp"
+assert_file_contains "firewalld adds the interface to its zone" "$FAKE_FIREWALL_CMD_LOG" "--permanent --zone=wireguard-install --add-interface=wg0"
+assert_file_contains "firewalld masquerades IPv4 client traffic" "$FAKE_FIREWALL_CMD_LOG" "--permanent --policy=wireguard-egress --add-rich-rule=rule family=ipv4 source address=10.66.66.0/24 destination not address=10.66.66.0/24 masquerade"
+assert_file_contains "firewalld applies the permanent rules" "$FAKE_FIREWALL_CMD_LOG" "--reload"
+unset FAKE_FIREWALL_CMD_LOG
 
 rm -f "${WG_DIR}/add-wg0-rules.sh" "${WG_DIR}/rm-wg0-rules.sh"
 FAKE_ACTIVE_SERVICE="nftables"
