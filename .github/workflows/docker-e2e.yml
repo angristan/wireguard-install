@@ -95,6 +95,42 @@ jobs:
               name: ubuntu-24.04-full-tunnel
               image: ubuntu:24.04
               full_tunnel: true
+          # Every job checks the default access policy. These jobs check the
+          # other policies with each firewall backend.
+          - os:
+              name: debian-13-policy-open
+              image: debian:13
+              client_ipv6: true
+              access_policy: open
+          - os:
+              name: debian-13-nftables-policy-open
+              image: debian:13
+              enable_nftables: true
+              client_ipv6: true
+              access_policy: open
+          - os:
+              name: fedora-44-firewalld-policy-open
+              image: fedora:44
+              enable_firewalld: true
+              client_ipv6: true
+              access_policy: open
+          - os:
+              name: debian-13-policy-no-internet
+              image: debian:13
+              client_ipv6: true
+              access_policy: no-internet
+          - os:
+              name: debian-13-nftables-policy-no-internet
+              image: debian:13
+              enable_nftables: true
+              client_ipv6: true
+              access_policy: no-internet
+          - os:
+              name: fedora-44-firewalld-policy-no-internet
+              image: fedora:44
+              enable_firewalld: true
+              client_ipv6: true
+              access_policy: no-internet
 
     name: ${{ matrix.os.name }}
     steps:
@@ -127,6 +163,7 @@ jobs:
           INTERACTIVE_INSTALL: ${{ matrix.os.interactive && 'y' || 'n' }}
           CLIENT_IPV6: ${{ matrix.os.client_ipv6 && 'y' || 'n' }}
           FULL_TUNNEL_TEST: ${{ matrix.os.full_tunnel && 'y' || 'n' }}
+          ACCESS_POLICY: ${{ matrix.os.access_policy || 'default' }}
         run: bash test/e2e/run-docker-e2e.sh
 
   apparmor-wg-quick:

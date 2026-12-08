@@ -12,6 +12,7 @@ FULL_TUNNEL_TEST=${FULL_TUNNEL_TEST:-n}
 ENABLE_NFTABLES=${ENABLE_NFTABLES:-n}
 ENABLE_FIREWALLD=${ENABLE_FIREWALLD:-n}
 INTERACTIVE_INSTALL=${INTERACTIVE_INSTALL:-n}
+ACCESS_POLICY=${ACCESS_POLICY:-default}
 FIREWALL_BACKEND_OVERRIDE=${FIREWALL_BACKEND_OVERRIDE:-}
 RUN_ID=${RUN_ID:-$(date +%s)-$$}
 NETWORK="wireguard-e2e-${RUN_ID}"
@@ -20,8 +21,6 @@ VOLUME="wireguard-e2e-shared-${RUN_ID}"
 SERVER_IMAGE="wireguard-e2e-server:${RUN_ID}"
 CLIENT_IMAGE="wireguard-e2e-client:${RUN_ID}"
 SERVER_CONTAINER="wireguard-e2e-server-${RUN_ID}"
-PROBE_CONTAINER="wireguard-e2e-probe-${RUN_ID}"
-FULL_TUNNEL_IPV4=${FULL_TUNNEL_IPV4:-172.29.0.30}
 WG_ENDPOINT=${WG_ENDPOINT:-wireguard-server}
 
 server_has_systemd() {
@@ -83,7 +82,6 @@ wait_for_server_file() {
 }
 
 cleanup() {
-	docker rm -f "$PROBE_CONTAINER" >/dev/null 2>&1 || true
 	docker rm -f "$SERVER_CONTAINER" >/dev/null 2>&1 || true
 	docker volume rm "$VOLUME" >/dev/null 2>&1 || true
 	docker network rm "$CLIENT_NETWORK" >/dev/null 2>&1 || true
@@ -131,15 +129,6 @@ if [[ $FULL_TUNNEL_TEST == "y" ]]; then
 fi
 docker volume create "$VOLUME" >/dev/null
 
-if [[ $FULL_TUNNEL_TEST == "y" ]]; then
-	echo "Starting full-tunnel probe container..."
-	docker run -d \
-		--name "$PROBE_CONTAINER" \
-		--network "$NETWORK" \
-		--ip "$FULL_TUNNEL_IPV4" \
-		busybox tail -f /dev/null >/dev/null
-fi
-
 echo "Starting WireGuard server container..."
 server_run_args=(
 	-d
@@ -158,6 +147,7 @@ server_run_args=(
 	-e "FIREWALL_BACKEND_OVERRIDE=${FIREWALL_BACKEND_OVERRIDE}"
 	-e "WG_ENDPOINT=${WG_ENDPOINT}"
 	-e "INTERACTIVE_INSTALL=${INTERACTIVE_INSTALL}"
+	-e "ACCESS_POLICY=${ACCESS_POLICY}"
 	-e "EXPECTED_FIREWALL_BACKEND=${EXPECTED_FIREWALL_BACKEND}"
 )
 if [[ $FULL_TUNNEL_TEST == "y" ]]; then
@@ -178,7 +168,6 @@ client_run_args=(
 	-v "${VOLUME}:/shared"
 	-e "CLIENT_IPV6=${CLIENT_IPV6}"
 	-e "FULL_TUNNEL_TEST=${FULL_TUNNEL_TEST}"
-	-e "FULL_TUNNEL_IPV4=${FULL_TUNNEL_IPV4}"
 )
 if [[ $FULL_TUNNEL_TEST == "y" ]]; then
 	client_run_args+=(

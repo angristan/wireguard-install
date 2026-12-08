@@ -18,6 +18,14 @@ WG_ALLOWED_IPV6=${WG_ALLOWED_IPV6:-fd77:77:77::/64}
 WG_DNS_1=${WG_DNS_1:-1.1.1.1}
 WG_DNS_2=${WG_DNS_2:-1.0.0.1}
 INTERACTIVE_INSTALL=${INTERACTIVE_INSTALL:-n}
+# default, open (client-to-client and LAN access) or no-internet (LAN access only)
+ACCESS_POLICY=${ACCESS_POLICY:-default}
+# Hosts behind the server, in network namespaces. The LAN is a private range,
+# which the default policy blocks. The internet host has a public address.
+LAN_IPV4_NETWORK=192.168.77.0/24
+LAN_IPV6_NETWORK=fd00:77::/64
+INTERNET_IPV4_NETWORK=198.51.100.0/24
+INTERNET_IPV6_NETWORK=2001:db8:77::/64
 EXPECTED_FIREWALL_BACKEND=${EXPECTED_FIREWALL_BACKEND:-}
 REVOKEE_NAME=${REVOKEE_NAME:-revokee}
 
@@ -37,7 +45,9 @@ wait_for_file() {
 	return 1
 }
 
-# Rules from all backends, without packet counters, so two snapshots can be compared.
+# Rules from all backends, without packet counters, so two snapshots can be
+# compared. The lines are sorted, because recreating a chain changes the order
+# in which nft lists the chains, but not the rules.
 firewall_snapshot() {
 	{
 		if command -v iptables >/dev/null; then
@@ -55,7 +65,7 @@ firewall_snapshot() {
 			firewall-cmd --list-all-zones || true
 			firewall-cmd --list-all-policies || true
 		fi
-	} 2>/dev/null | sed -E 's/counter packets [0-9]+ bytes [0-9]+/counter/'
+	} 2>/dev/null | sed -E 's/counter packets [0-9]+ bytes [0-9]+/counter/' | sort
 }
 
 restart_wireguard() {
@@ -84,6 +94,16 @@ if [[ ! -c /dev/net/tun ]]; then
 	chmod 600 /dev/net/tun
 fi
 
+case $ACCESS_POLICY in
+default | open | no-internet) ;;
+*)
+	echo "ACCESS_POLICY must be default, open or no-internet." >&2
+	exit 1
+	;;
+esac
+
+# The client routes the hosts behind the server through the tunnel, so the
+# server firewall decides whether it reaches them.
 if [[ $FULL_TUNNEL_TEST == "y" ]]; then
 	if [[ $CLIENT_IPV6 == "y" ]]; then
 		allowed_ips="0.0.0.0/0,::/0"
@@ -91,10 +111,18 @@ if [[ $FULL_TUNNEL_TEST == "y" ]]; then
 		allowed_ips="0.0.0.0/0"
 	fi
 elif [[ $CLIENT_IPV6 == "y" ]]; then
-	allowed_ips="${WG_ALLOWED_IPV4},${WG_ALLOWED_IPV6}"
+	allowed_ips="${WG_ALLOWED_IPV4},${WG_ALLOWED_IPV6},${LAN_IPV4_NETWORK},${INTERNET_IPV4_NETWORK},${LAN_IPV6_NETWORK},${INTERNET_IPV6_NETWORK}"
 else
-	allowed_ips="$WG_ALLOWED_IPV4"
+	allowed_ips="${WG_ALLOWED_IPV4},${LAN_IPV4_NETWORK},${INTERNET_IPV4_NETWORK}"
 fi
+
+policy_args=()
+local_networks="$LAN_IPV4_NETWORK"
+[[ $CLIENT_IPV6 == "y" ]] && local_networks+=",$LAN_IPV6_NETWORK"
+case $ACCESS_POLICY in
+open) policy_args=(--client-to-client --local-network "$local_networks") ;;
+no-internet) policy_args=(--no-route-internet --local-network "$local_networks") ;;
+esac
 
 if [[ $INTERACTIVE_INSTALL == "y" ]]; then
 	echo "Running WireGuard installer interactively..."
@@ -106,8 +134,9 @@ if [[ $INTERACTIVE_INSTALL == "y" ]]; then
 	else
 		answers+=(1 "$WG_SERVER_IPV4")
 	fi
-	# 7 is the "Custom" DNS choice
-	answers+=("$WG_PORT" 7 "$WG_DNS_1" "$WG_DNS_2" "$allowed_ips" 1)
+	# Internet routing, no client-to-client access, no LAN access, and 7 is
+	# the "Custom" DNS choice
+	answers+=("$WG_PORT" y n n 7 "$WG_DNS_1" "$WG_DNS_2" "$allowed_ips" 1)
 	{
 		printf '%s\n' "${answers[@]}"
 		printf 'x%s\n' "$CLIENT_NAME"
@@ -135,6 +164,7 @@ else
 	if [[ $FULL_TUNNEL_TEST == "n" ]]; then
 		install_args+=(--allowed-ips "$allowed_ips")
 	fi
+	install_args+=(${policy_args[@]+"${policy_args[@]}"})
 	"${INSTALLER[@]}" "${install_args[@]}"
 fi
 
@@ -261,6 +291,64 @@ rm -rf /root/fourth.conf /home/e2e-user
 
 "${INSTALLER[@]}" client add "$REVOKEE_NAME" --output "/shared/${REVOKEE_NAME}.conf"
 
+echo "Adding hosts behind the server for the access policy checks..."
+# Connects a new network namespace to the server with a veth pair.
+add_namespace() {
+	local name=$1
+	ip netns add "$name"
+	ip link add "$name" type veth peer name eth0 netns "$name"
+	ip link set "$name" up
+	ip -n "$name" link set lo up
+	ip -n "$name" link set eth0 up
+}
+# The LAN host has no route back to the VPN subnet, so it only answers when
+# the server masquerades the traffic.
+add_namespace e2e-lan
+ip address add "${LAN_IPV4_NETWORK%.*/*}.1/24" dev e2e-lan
+ip -n e2e-lan address add "${LAN_IPV4_NETWORK%.*/*}.2/24" dev eth0
+add_namespace e2e-inet
+ip address add "${INTERNET_IPV4_NETWORK%.*/*}.1/24" dev e2e-inet
+ip -n e2e-inet address add "${INTERNET_IPV4_NETWORK%.*/*}.2/24" dev eth0
+ip -n e2e-inet route add default via "${INTERNET_IPV4_NETWORK%.*/*}.1"
+if [[ $CLIENT_IPV6 == "y" ]]; then
+	ip address add "${LAN_IPV6_NETWORK%/*}1/64" dev e2e-lan nodad
+	ip -n e2e-lan address add "${LAN_IPV6_NETWORK%/*}2/64" dev eth0 nodad
+	ip address add "${INTERNET_IPV6_NETWORK%/*}1/64" dev e2e-inet nodad
+	ip -n e2e-inet address add "${INTERNET_IPV6_NETWORK%/*}2/64" dev eth0 nodad
+	ip -n e2e-inet route add default via "${INTERNET_IPV6_NETWORK%/*}1"
+fi
+# A second client, which connects to the server through its own veth pair.
+"${INSTALLER[@]}" client add policy-peer --output /tmp/policy-peer.conf
+add_namespace e2e-peer
+ip address add 192.0.2.1/30 dev e2e-peer
+ip -n e2e-peer address add 192.0.2.2/30 dev eth0
+ip -n e2e-peer link add wg-peer type wireguard
+{
+	wg-quick strip /tmp/policy-peer.conf |
+		sed -e "s|^Endpoint = .*|Endpoint = 192.0.2.1:${WG_PORT}|" -e "s|^AllowedIPs = .*|AllowedIPs = ${WG_ALLOWED_IPV4}|"
+	echo "PersistentKeepalive = 1"
+} >/tmp/policy-peer-wg.conf
+ip netns exec e2e-peer wg setconf wg-peer /tmp/policy-peer-wg.conf
+peer_addresses=$(sed -n 's/^Address = //p' /tmp/policy-peer.conf)
+peer_ipv4=${peer_addresses%%/*}
+ip -n e2e-peer address add "${peer_ipv4}/32" dev wg-peer
+ip -n e2e-peer link set wg-peer up
+ip -n e2e-peer route add "$WG_ALLOWED_IPV4" dev wg-peer
+
+[[ $ACCESS_POLICY == "open" ]] && peer_access=allowed || peer_access=blocked
+[[ $ACCESS_POLICY == "default" ]] && lan_access=blocked || lan_access=allowed
+[[ $ACCESS_POLICY == "no-internet" ]] && internet_access=blocked || internet_access=allowed
+{
+	echo "peer $peer_ipv4 $peer_access"
+	echo "lan ${LAN_IPV4_NETWORK%.*/*}.2 $lan_access"
+	echo "internet ${INTERNET_IPV4_NETWORK%.*/*}.2 $internet_access"
+	if [[ $CLIENT_IPV6 == "y" ]]; then
+		echo "lan-ipv6 ${LAN_IPV6_NETWORK%/*}2 $lan_access"
+		echo "internet-ipv6 ${INTERNET_IPV6_NETWORK%/*}2 $internet_access"
+	fi
+} >/shared/policy-expectations
+cat /shared/policy-expectations
+
 touch /shared/server-ready
 echo "WireGuard server E2E setup complete."
 
@@ -285,6 +373,10 @@ if ! has_systemd; then
 	# The test started the interface without OpenRC, so it stops it the same way.
 	wg-quick down "$WG_INTERFACE"
 fi
+
+for namespace in e2e-lan e2e-inet e2e-peer; do
+	ip netns delete "$namespace"
+done
 
 # Uninstall removes the client files it wrote to home directories.
 "${INSTALLER[@]}" client add leftover
