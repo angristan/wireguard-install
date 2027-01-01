@@ -445,6 +445,28 @@ else
 	pass "invalid configuration fails"
 fi
 
+(
+	set_common_config
+	ROUTE_INTERNET=n
+	CLIENT_DNS_1=""
+	CLIENT_DNS_2=""
+	writeParams
+	unset CLIENT_DNS_1 CLIENT_DNS_2
+	loadParams
+	assert_eq "new clients keep their own DNS when internet routing is disabled" "" "$(buildDnsList)"
+
+	CLIENT_DNS_1="10.0.0.53"
+	writeParams
+	unset CLIENT_DNS_1 CLIENT_DNS_2
+	loadParams
+	assert_eq "new clients keep a single custom resolver" "10.0.0.53" "$(buildDnsList)"
+
+	echo "SERVER_WG_NIC=wg0" >"$PARAMS_FILE"
+	unset CLIENT_DNS_1 CLIENT_DNS_2
+	loadParams
+	assert_eq "missing DNS settings use the defaults" "1.1.1.1,1.0.0.1" "$(buildDnsList)"
+)
+
 set_common_config
 writeParams
 assert_file_contains "params file writes interface" "$PARAMS_FILE" "SERVER_WG_NIC=wg0"

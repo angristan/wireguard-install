@@ -404,8 +404,9 @@ loadParams() {
 	source "$PARAMS_FILE"
 	CLIENT_IPV4=${CLIENT_IPV4:-y}
 	CLIENT_IPV6=${CLIENT_IPV6:-y}
-	CLIENT_DNS_1=${CLIENT_DNS_1:-$DEFAULT_CLIENT_DNS_1}
-	CLIENT_DNS_2=${CLIENT_DNS_2:-$DEFAULT_CLIENT_DNS_2}
+	# An empty value means the client should omit that resolver.
+	CLIENT_DNS_1=${CLIENT_DNS_1-$DEFAULT_CLIENT_DNS_1}
+	CLIENT_DNS_2=${CLIENT_DNS_2-$DEFAULT_CLIENT_DNS_2}
 }
 
 checkVirt() {
